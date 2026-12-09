@@ -135,6 +135,8 @@ How it works:
 4. The runner checks the request again, runs the play, and writes `ocp-install-runner/status/<id>.json` and `ocp-install-runner/logs/<id>.log` (root-owned, read-only to the UI). The panel polls every 5 seconds and shows the state, the exit code, and the last 64 KiB of the log.
 5. A request the runner has not picked up after 60 seconds shows "The edge host runner has not answered", with the runner's enable steps. **Withdraw request** removes a request the runner has not started. The runner rejects any request older than 15 minutes, so a forgotten request never starts an install later.
 
+If the shared edge password is not unlocked on the host, the runner rejects the request and the panel shows the command to run on the edge host (as root, on a terminal): `sudo /usr/local/sbin/ocp-install-runner unlock`. It asks for the password twice, keeps it in memory (`/run`, tmpfs) for 15 minutes, and removes it when an install ends. The password is never typed into this UI. Then press **Install cluster** again.
+
 One request at a time: the button is disabled while a request is waiting or an install is running. Folder and file names on the path must use letters, digits, dot, dash, and underscore, the same rule the runner applies.
 
 The installer's `kubeconfig` and `kubeadmin-password` are written by the host play under `/opt/ocp/baremetal/<version>/install/auth/`, root-owned, outside this workspace. The UI cannot read them.
@@ -331,9 +333,9 @@ npm run test:backend
 | `PUT` | `/api/v1/configuration` | Save the blueprint, workspace destination, and node preferences |
 | `POST` | `/api/v1/ansible-files` | Write the reviewed inventory and variables into the workspace |
 | `GET` | `/api/v1/ocp-install` | Install button state: enabled, ready, busy, and the latest request status and log tail. `?requestId=` picks one request |
-| `POST` | `/api/v1/ocp-install` | Write an install request for the edge host runner. HTTPS required. 403 unless `OCP_INSTALL_ENABLED=1` |
-| `DELETE` | `/api/v1/ocp-install?requestId=<id>` | Withdraw a request the runner has not picked up |
+| `POST` | `/api/v1/ocp-install` | Write an install request for the edge host runner. HTTPS required. 403 unless `OCP_INSTALL_ENABLED=1`, the `X-Requested-With: ocp-metal-ui` header is sent, and `Sec-Fetch-Site` (when present) is `same-origin`. One at a time: a second request gets 409 |
+| `DELETE` | `/api/v1/ocp-install?requestId=<id>` | Withdraw a request the runner has not picked up. HTTPS and the same header rules as `POST`. 409 once the runner reports running, succeeded, failed or rejected |
 
-The API has no application login. HTTPS protects Redfish credentials in transit. It does not authenticate the operator. Keep the service on a network you control.
+The API has no application login. HTTPS protects Redfish credentials in transit. It does not authenticate the operator. Keep the service on a network you control. The install POST and DELETE refuse cross-site requests (a custom header the panel sends, plus the `Sec-Fetch-Site` check), so another web page open in the operator's browser cannot start an install; a request with no `Sec-Fetch-Site` header, such as from curl, still needs the custom header.
 
 Generated host vars contain hardware inventory. Handle that data under your organization's policy. Keep secrets in Ansible Vault. Redfish credentials are not written to disk.

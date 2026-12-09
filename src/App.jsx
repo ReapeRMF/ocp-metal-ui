@@ -2031,9 +2031,14 @@ async function fetchInstallState() {
 // writes a request file after the server re-checks the generated files.
 // The root runner on the edge host runs the install play and writes the
 // status and log this panel polls. The UI never runs the install.
+// Sent on the install POST and DELETE. The server refuses them without it,
+// which stops another web page from starting an install (CSRF).
+const OCP_INSTALL_HEADERS = { 'X-Requested-With': 'ocp-metal-ui' };
+
 function InstallClusterPanel({ httpsEnabled, generatedAt }) {
   const [state, setState] = useState(null);
   const [error, setError] = useState('');
+  const [loadError, setLoadError] = useState('');
   const [busy, setBusy] = useState(false);
 
   const [tick, setTick] = useState(0);
@@ -2043,10 +2048,13 @@ function InstallClusterPanel({ httpsEnabled, generatedAt }) {
     let cancelled = false;
     fetchInstallState()
       .then((body) => {
-        if (!cancelled) setState(body);
+        if (!cancelled) {
+          setState(body);
+          setLoadError('');
+        }
       })
       .catch((fetchError) => {
-        if (!cancelled) setError(fetchError.message);
+        if (!cancelled) setLoadError(fetchError.message);
       });
     return () => {
       cancelled = true;
@@ -2061,6 +2069,13 @@ function InstallClusterPanel({ httpsEnabled, generatedAt }) {
     return () => clearInterval(timer);
   }, [active, refresh]);
 
+  if (!state && loadError) {
+    return (
+      <Card isPlain className="pf-v6-u-mt-lg" aria-label="Install the cluster">
+        <CardBody><p role="alert" className="yaml-review-error">{loadError}</p></CardBody>
+      </Card>
+    );
+  }
   if (!state) return null;
   if (state.enabled === false) {
     return (
@@ -2075,7 +2090,7 @@ function InstallClusterPanel({ httpsEnabled, generatedAt }) {
     setBusy(true);
     setError('');
     try {
-      const response = await fetch('/api/v1/ocp-install', { method: 'POST' });
+      const response = await fetch('/api/v1/ocp-install', { method: 'POST', headers: OCP_INSTALL_HEADERS });
       const body = await response.json();
       if (!response.ok) throw new Error(body.error || `Install request failed (HTTP ${response.status}).`);
       refresh();
@@ -2090,8 +2105,19 @@ function InstallClusterPanel({ httpsEnabled, generatedAt }) {
     const requestId = state?.status?.requestId;
     if (!requestId) return;
     setBusy(true);
+    setError('');
     try {
-      await fetch(`/api/v1/ocp-install?requestId=${encodeURIComponent(requestId)}`, { method: 'DELETE' });
+      const response = await fetch(`/api/v1/ocp-install?requestId=${encodeURIComponent(requestId)}`, {
+        method: 'DELETE',
+        headers: OCP_INSTALL_HEADERS,
+      });
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({}));
+        throw new Error(body.error || `Withdraw failed (HTTP ${response.status}).`);
+      }
+      refresh();
+    } catch (deleteError) {
+      setError(deleteError.message);
       refresh();
     } finally {
       setBusy(false);
@@ -2122,7 +2148,18 @@ function InstallClusterPanel({ httpsEnabled, generatedAt }) {
           )}
         </div>
         {hint && <p className="workflow-action-status">{hint}</p>}
-        {error && <p role="alert" className="yaml-review-error">{error}</p>}
+        {(error || loadError) && <p role="alert" className="yaml-review-error">{error || loadError}</p>}
+        {status.unlockCommand && (
+          <div role="alert" className="yaml-review-error" data-install-locked={status.code}>
+            <p>
+              The shared edge password is locked on the edge host. Unlock it there, as root,
+              on a terminal. The command asks for the password twice and keeps it in memory
+              for 15 minutes. Nothing is typed into this page.
+            </p>
+            <pre>{status.unlockCommand}</pre>
+            <p>Then press Install cluster again.</p>
+          </div>
+        )}
         <p role="status" className="workflow-action-status" data-install-state={runState}>
           <strong>{OCP_INSTALL_LABELS[runState] || runState}</strong>
           {status.message ? ` ${status.message}` : ''}

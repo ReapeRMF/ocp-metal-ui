@@ -174,6 +174,30 @@ class OcpInstallTests(unittest.TestCase):
         self.assertEqual(status["state"], "failed")
         self.assertNotIn("logTail", status)
 
+    def test_locked_rejection_carries_the_unlock_instruction(self):
+        rid = "a1b2c3d4-0000-4000-8000-000000000002"
+        status_dir = self.ws / "ocp-install-runner" / "status"
+        status_dir.mkdir(parents=True)
+        for code in ("locked", "unlock-expired", "unlock-unsafe", "unlock-unusable"):
+            (status_dir / f"{rid}.json").write_text(json.dumps({
+                "request_id": rid, "state": "rejected", "code": code,
+                "message": "Run 'sudo /usr/local/sbin/ocp-install-runner unlock' on the edge host first.",
+                "log_path": None,
+            }))
+            status = ocp_install.read_status(self.ws, rid)
+            self.assertEqual(status["state"], "rejected")
+            self.assertEqual(status["code"], code)
+            self.assertEqual(status["unlockCommand"], "sudo /usr/local/sbin/ocp-install-runner unlock")
+        # Other rejections show their message but no unlock hint.
+        (status_dir / f"{rid}.json").write_text(json.dumps({
+            "request_id": rid, "state": "rejected", "code": "other", "message": "bad hash", "log_path": None,
+        }))
+        self.assertNotIn("unlockCommand", ocp_install.read_status(self.ws, rid))
+        (status_dir / f"{rid}.json").write_text(json.dumps({
+            "request_id": rid, "state": "rejected", "message": "bad hash", "log_path": None,
+        }))
+        self.assertNotIn("unlockCommand", ocp_install.read_status(self.ws, rid))
+
     def test_bad_request_id_reads_nothing(self):
         self.assertEqual(ocp_install.read_status(self.ws, "../../etc/passwd"), {"state": "none"})
         with self.assertRaises(ocp_install.InstallRequestError):

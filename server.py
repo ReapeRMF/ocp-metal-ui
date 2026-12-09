@@ -9,6 +9,7 @@ import shutil
 import ssl
 import subprocess
 import tempfile
+import threading
 import uuid
 from binascii import hexlify, unhexlify
 
@@ -42,6 +43,9 @@ TLS_KEY_FILE = os.environ.get("TLS_KEY_FILE")
 # The Install button. Off and hidden unless the service sets
 # OCP_INSTALL_ENABLED=1. The edge host runner has its own root-only flag.
 OCP_INSTALL_ENABLED = ocp_install.enabled()
+OCP_INSTALL_LOCK = threading.Lock()
+OCP_INSTALL_REQUEST_HEADER = "X-Requested-With"
+OCP_INSTALL_REQUEST_HEADER_VALUE = "ocp-metal-ui"
 MAX_REQUEST_BYTES = 5 * 1024 * 1024
 ANSIBLE_OUTPUT_SUBDIR = "ocp-metal-ui"
 ANSIBLE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -2841,6 +2845,28 @@ class ApiHandler(BaseHTTPRequestHandler):
         except psycopg.Error:
             self.send_json(500, {"error": "Database operation failed."})
 
+    def _ocp_install_same_origin(self):
+        """Cross-site protection for the install POST and DELETE. The UI has
+        no login, so these checks are what stop another web page from
+        queueing a root install through an operator's browser.
+
+        1. The panel sends X-Requested-With. A cross-site form cannot set a
+           custom header, and a cross-site fetch that sets one needs a CORS
+           preflight, which this server never approves.
+        2. Sec-Fetch-Site, when the browser sends it, must be same-origin.
+           A missing header is allowed: every current browser sends it, so a
+           missing one means curl or a script, which is not a cross-site
+           attack, and check 1 still applies to it.
+        """
+        if self.headers.get(OCP_INSTALL_REQUEST_HEADER) != OCP_INSTALL_REQUEST_HEADER_VALUE:
+            self.send_json(403, {"error": f"Missing the {OCP_INSTALL_REQUEST_HEADER} header. Use the install panel."})
+            return False
+        site = self.headers.get("Sec-Fetch-Site")
+        if site is not None and site.strip().lower() != "same-origin":
+            self.send_json(403, {"error": "Cross-site install requests are refused."})
+            return False
+        return True
+
     def request_ocp_install(self):
         if not OCP_INSTALL_ENABLED:
             self.send_json(
@@ -2848,18 +2874,23 @@ class ApiHandler(BaseHTTPRequestHandler):
                 {"error": "The OpenShift install button is off. Set OCP_INSTALL_ENABLED=1 on the UI service to use it."},
             )
             return
+        if not self._ocp_install_same_origin():
+            return
         if not isinstance(self.connection, ssl.SSLSocket):
             self.send_json(426, {"error": "Cluster installs are started only over HTTPS."})
             return
         workspace = ANSIBLE_WORKING_DIR.resolve()
         try:
-            last = self._ocp_install_setting("ocp_install_last_request")
-            reason = ocp_install.busy(workspace, last)
-            if reason:
-                raise ocp_install.InstallRequestError(reason)
-            files = ocp_install.verify(workspace, self._ocp_install_setting("ocp_install_files"))
-            request = ocp_install.write_request(workspace, files)
-            self._save_ocp_install_setting("ocp_install_last_request", request["request_id"])
+            # One lock from the busy check to the saved id, so two requests
+            # that arrive together cannot both pass the check.
+            with OCP_INSTALL_LOCK:
+                last = self._ocp_install_setting("ocp_install_last_request")
+                reason = ocp_install.busy(workspace, last)
+                if reason:
+                    raise ocp_install.InstallRequestError(reason)
+                files = ocp_install.verify(workspace, self._ocp_install_setting("ocp_install_files"))
+                request = ocp_install.write_request(workspace, files)
+                self._save_ocp_install_setting("ocp_install_last_request", request["request_id"])
             self.send_json(
                 202,
                 {
@@ -2880,11 +2911,24 @@ class ApiHandler(BaseHTTPRequestHandler):
         if not OCP_INSTALL_ENABLED:
             self.send_json(403, {"error": "The OpenShift install button is off."})
             return
+        if not self._ocp_install_same_origin():
+            return
+        if not isinstance(self.connection, ssl.SSLSocket):
+            self.send_json(426, {"error": "Cluster installs are changed only over HTTPS."})
+            return
+        workspace = ANSIBLE_WORKING_DIR.resolve()
+        request_id = (parse_qs(urlparse(self.path).query).get("requestId") or [None])[0]
         try:
-            removed = ocp_install.cancel_request(
-                ANSIBLE_WORKING_DIR.resolve(),
-                (parse_qs(urlparse(self.path).query).get("requestId") or [None])[0],
-            )
+            with OCP_INSTALL_LOCK:
+                # Withdraw is only for a request the runner has not touched.
+                # Once the runner wrote a status (running, or finished), the
+                # request file is its record, so it stays.
+                state = ocp_install.read_status(workspace, request_id).get("state")
+                if state in ocp_install.STARTED_STATES:
+                    raise ocp_install.InstallRequestError(
+                        f"This install is {state}; it can no longer be withdrawn.", 409
+                    )
+                removed = ocp_install.cancel_request(workspace, request_id)
         except ocp_install.InstallRequestError as error:
             self.send_json(error.status, {"error": str(error)})
             return

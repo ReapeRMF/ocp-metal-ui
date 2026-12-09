@@ -38,6 +38,14 @@ LOG_TAIL_BYTES = 64 * 1024
 # "the runner did not answer", which is what an off runner looks like.
 RUNNER_SILENT_SECONDS = 60
 ACTIVE_STATES = {"running"}
+# Any status the runner wrote means it has taken the request.
+STARTED_STATES = {"running", "succeeded", "failed", "rejected"}
+
+
+# Runner reasons that mean "the shared edge password is not unlocked on
+# the host". The UI shows the unlock command for these.
+UNLOCK_CODES = {"locked", "unlock-expired", "unlock-unsafe", "unlock-unusable"}
+UNLOCK_COMMAND = "sudo /usr/local/sbin/ocp-install-runner unlock"
 
 
 class InstallRequestError(ValueError):
@@ -134,7 +142,7 @@ def record(workspace: Path, install_config: Path, agent_config: Path, inventory:
     for key, path in zip(FILE_KEYS, (install_config, agent_config, inventory)):
         rel = relative_path(workspace, path)
         files[key] = {"path": rel, "sha256": hash_file(workspace, rel)}
-    return {"files": files, "recorded_at": utc_stamp()}
+    return {"files": files}
 
 
 def verify(workspace: Path, recorded) -> dict:
@@ -256,10 +264,12 @@ def read_status(workspace: Path, request_id, now=None) -> dict:
         if isinstance(status, dict) and status.get("request_id") == request_id:
             result = {
                 key: status.get(key)
-                for key in ("state", "message", "exit_code", "requested_at", "received_at",
+                for key in ("state", "message", "code", "exit_code", "requested_at", "received_at",
                             "started_at", "finished_at", "updated_at")
             }
             result["requestId"] = request_id
+            if result.get("code") in UNLOCK_CODES:
+                result["unlockCommand"] = UNLOCK_COMMAND
             log_rel = f"{RUNNER_DIR}/logs/{request_id}.log"
             # The runner always writes this exact path. Anything else is ignored.
             if status.get("log_path") == log_rel:
