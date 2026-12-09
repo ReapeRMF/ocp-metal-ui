@@ -293,7 +293,7 @@ npm run build
 npm run test:backend
 ```
 
-`npm run test:backend` needs `DATABASE_URL` for a PostgreSQL database, plus `PyYAML` and `ansible-core` in the Python environment. Four tests compare the UI with the separate `ocp-ansible-playbooks` repository. They read its `playbooks/` directory from `OCP_ANSIBLE_PLAYBOOKS_DIR`, and they skip with a reason when that directory is missing (the default is the maintainer's workstation path). Pull requests to `main` run the lint, build and backend tests in GitHub Actions. Draft PRs are skipped.
+`npm run test:backend` needs `DATABASE_URL` for a PostgreSQL database, plus `PyYAML` and `ansible-core` in the Python environment. Four tests compare the UI with the separate `ocp-ansible-playbooks` repository. They read its `playbooks/` directory from `OCP_ANSIBLE_PLAYBOOKS_DIR`, which has no default. They skip with a reason when the variable is unset or empty, or when the directory does not contain `render_agent_install.yml`. Planned: once the CI workflow is added (`ocp-metal-ui-ci.yml`, added by David), pull requests to `main` will run the lint, build and backend tests in GitHub Actions, and draft PRs will be skipped.
 
 ## API
 

@@ -17,18 +17,19 @@ import server
 NODE_UUID = "8a4f91c2-38d1-4bda-912c-bbfa47821001"
 
 # Four tests compare the UI with the ocp-ansible-playbooks checkout, a separate
-# repository. Point OCP_ANSIBLE_PLAYBOOKS_DIR at its playbooks/ directory. The
-# default is the maintainer's workstation path, so a local run is unchanged.
-# CI has no copy of that repository, so those tests skip with this reason.
-PLAYBOOKS_DIR = Path(
-    os.environ.get(
-        "OCP_ANSIBLE_PLAYBOOKS_DIR",
-        "/home/dstratfo/git-repos/ansible/ocp-ansible-playbooks/playbooks",
-    )
-)
+# repository. Point OCP_ANSIBLE_PLAYBOOKS_DIR at its playbooks/ directory. There
+# is no default. When the variable is unset or empty, or the directory does not
+# hold the marker file render_agent_install.yml, those tests skip with a reason.
+# CI has no copy of that repository.
+_PLAYBOOKS_ENV = (os.environ.get("OCP_ANSIBLE_PLAYBOOKS_DIR") or "").strip()
+PLAYBOOKS_DIR = Path(_PLAYBOOKS_ENV) if _PLAYBOOKS_ENV else None
+_PLAYBOOKS_MARKER = "render_agent_install.yml"
 needs_playbooks_checkout = unittest.skipUnless(
-    PLAYBOOKS_DIR.is_dir(),
-    "needs the ocp-ansible-playbooks checkout (set OCP_ANSIBLE_PLAYBOOKS_DIR); "
+    PLAYBOOKS_DIR is not None
+    and PLAYBOOKS_DIR.is_dir()
+    and (PLAYBOOKS_DIR / _PLAYBOOKS_MARKER).is_file(),
+    "needs the ocp-ansible-playbooks checkout: set OCP_ANSIBLE_PLAYBOOKS_DIR to "
+    "its playbooks/ directory (it must contain render_agent_install.yml); "
     "not available in CI",
 )
 
