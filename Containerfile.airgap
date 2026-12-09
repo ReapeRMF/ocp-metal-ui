@@ -1,4 +1,9 @@
-FROM docker.io/library/python:3.13-alpine
+# CentOS Stream 9, pinned by digest: the same base family as the btb
+# service images (bind, dhcp, tftp, ipa-builder). glibc, dnf, RHEL 9 ABI.
+# Refresh: skopeo inspect --format '{{.Digest}}' docker://quay.io/centos/centos:stream9
+# build-the-builder records the version in pins/versions.yml (python_ui_version)
+# and pins/catalog.yml (build_bases).
+FROM quay.io/centos/centos:stream9@sha256:712c1f756bf584e0cdb32c8455040904dee860b4b06167aa6c8bebabd34a7b39
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -6,13 +11,19 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-RUN apk add --no-cache openssh-keygen \
-    && addgroup -S -g 10001 app \
-    && adduser -S -D -H -u 10001 -G app app \
+# python3.12 from AppStream (the image's python3 is 3.9). openssh provides
+# ssh-keygen for the install-secrets SSH key. shadow-utils provides useradd.
+# hadolint ignore=DL3041
+RUN dnf -y install --nodocs --setopt=install_weak_deps=False \
+        python3.12 python3.12-pip openssh shadow-utils \
+    && dnf clean all \
+    && rm -rf /var/cache/dnf \
+    && groupadd -r -g 10001 app \
+    && useradd -r -u 10001 -g app -M -d /app -s /sbin/nologin app \
     && mkdir -p /data /ansible \
     && chown 10001:10001 /data /ansible
 
-RUN pip install --no-cache-dir "cryptography==50.0.0" "psycopg[binary]==3.3.8"
+RUN python3.12 -m pip install --no-cache-dir "cryptography==50.0.0" "psycopg[binary]==3.3.8"
 
 COPY --chown=10001:10001 server.py /app/server.py
 COPY --chown=10001:10001 agent_install.py /app/agent_install.py
@@ -28,4 +39,4 @@ VOLUME ["/data", "/ansible"]
 EXPOSE 8080
 USER 10001:10001
 
-CMD ["python3", "/app/server.py"]
+CMD ["python3.12", "/app/server.py"]
