@@ -187,7 +187,7 @@ npm ci
 ./airgap-build-bundle.sh
 ```
 
-The script compiles `dist/`, vaults `pull-secret.json`, builds `Containerfile.airgap`, and writes `ocp-metal-ui-engine-bundle.tar`. Copy that tarball and `airgap-deploy-bundle.sh` to the disconnected host. `package-lock.json` pins the JavaScript dependencies. `Containerfile.airgap` builds on CentOS Stream 9 (`quay.io/centos/centos:stream9`), pinned by digest, with Python 3.12 from AppStream. To refresh the pin, run `skopeo inspect --format '{{.Digest}}' docker://quay.io/centos/centos:stream9` and update the `FROM` line; Quay expires old Stream 9 digests, so an old pin stops pulling. The `dnf install` step needs the CentOS mirrors at build time.
+The script compiles `dist/`, vaults `pull-secret.json`, builds `Containerfile.airgap`, and writes `ocp-metal-ui-engine-bundle.tar`. Copy that tarball and `airgap-deploy-bundle.sh` to the disconnected host. `package-lock.json` pins the JavaScript dependencies. `Containerfile.airgap` builds on Red Hat UBI 9 minimal (`registry.access.redhat.com/ubi9/ubi-minimal`), pinned by digest, with Python 3.12 from the UBI AppStream repo. Every package comes from the free UBI repos, so the build needs no Red Hat entitlement, only access to `registry.access.redhat.com` and the UBI repos (`cdn-ubi.redhat.com`) on the build host. To refresh the pin, run `skopeo inspect --format '{{.Digest}}' docker://registry.access.redhat.com/ubi9/ubi-minimal:latest` and update the `FROM` line.
 
 ## Deploy on the installed host
 

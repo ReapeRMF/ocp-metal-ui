@@ -1,9 +1,10 @@
-# CentOS Stream 9, pinned by digest: the same base family as the btb
-# service images (bind, dhcp, tftp, ipa-builder). glibc, dnf, RHEL 9 ABI.
-# Refresh: skopeo inspect --format '{{.Digest}}' docker://quay.io/centos/centos:stream9
+# Red Hat UBI 9 minimal, pinned by digest (David, Dec 9 2026: UBI9 except
+# where Stream 9 is needed). Every package below comes from the free UBI 9
+# repos, so the build needs no Red Hat entitlement.
+# Refresh: skopeo inspect --format '{{.Digest}}' docker://registry.access.redhat.com/ubi9/ubi-minimal:latest
 # build-the-builder records the version in pins/versions.yml (python_ui_version)
 # and pins/catalog.yml (build_bases).
-FROM quay.io/centos/centos:stream9@sha256:712c1f756bf584e0cdb32c8455040904dee860b4b06167aa6c8bebabd34a7b39
+FROM registry.access.redhat.com/ubi9/ubi-minimal@sha256:597d58634e145d840c1508f8c4997e4b3e3a946447f50ab45324ebfcc4769e69
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -11,13 +12,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# python3.12 from AppStream (the image's python3 is 3.9). openssh provides
-# ssh-keygen for the install-secrets SSH key. shadow-utils provides useradd.
+# python3.12 from the UBI AppStream repo (the platform python3 is 3.9).
+# openssh provides ssh-keygen for the install-secrets SSH key. shadow-utils
+# provides useradd.
 # hadolint ignore=DL3041
-RUN dnf -y install --nodocs --setopt=install_weak_deps=False \
+RUN microdnf -y install --nodocs --setopt=install_weak_deps=0 \
         python3.12 python3.12-pip openssh shadow-utils \
-    && dnf clean all \
-    && rm -rf /var/cache/dnf \
+    && microdnf clean all \
     && groupadd -r -g 10001 app \
     && useradd -r -u 10001 -g app -M -d /app -s /sbin/nologin app \
     && mkdir -p /data /ansible \
