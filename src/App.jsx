@@ -234,6 +234,7 @@ export default function App() {
   blueprintRef.current = blueprint;
   const [redfishEndpoints, setRedfishEndpoints] = useState([]);
   const [httpsEnabled, setHttpsEnabled] = useState(false);
+  const [ocpInstallEnabled, setOcpInstallEnabled] = useState(false);
   const [isSavingConfiguration, setIsSavingConfiguration] = useState(false);
   const [configPreview, setConfigPreview] = useState(null);
   const [yamlView, setYamlView] = useState('');
@@ -368,6 +369,7 @@ export default function App() {
           baseUrl
         })));
         setHttpsEnabled(Boolean(config.httpsEnabled));
+        setOcpInstallEnabled(config.ocpInstallEnabled === true);
         const loadedNodes = await loadInventory();
         if (!cancelled) {
           setInventoryError('');
@@ -704,6 +706,8 @@ export default function App() {
                   onConfirm={commitReviewedConfiguration}
                   configPreview={configPreview}
                   onViewYaml={setYamlView}
+                  ocpInstallEnabled={ocpInstallEnabled}
+                  httpsEnabled={httpsEnabled}
                 />
               )}
               {page.stage === 'discovered' && (
@@ -1886,7 +1890,7 @@ function InventoryStep({ nodes, configs, onChangeField, onBondToggle, onReview, 
   );
 }
 
-function InventoryReviewPage({ nodes, configs, machineNetworkCidr, outputDirectory, status, error, isRefreshing, onRefresh, onBack, onConfirm, configPreview, onViewYaml }) {
+function InventoryReviewPage({ nodes, configs, machineNetworkCidr, outputDirectory, status, error, isRefreshing, onRefresh, onBack, onConfirm, configPreview, onViewYaml, ocpInstallEnabled, httpsEnabled }) {
   const discoveredNodes = nodes.filter((node) => !node.is_placeholder);
   const unnamedNodes = nodes.filter((node) => !configs[node.uuid]?.ansibleHost?.trim());
   const missingSerials = discoveredNodes.filter((node) => !node.serial_number);
@@ -1992,8 +1996,146 @@ function InventoryReviewPage({ nodes, configs, machineNetworkCidr, outputDirecto
           </Button>
         </div>
         {configPreview?.error && <p role="alert" className="yaml-review-error">{configPreview.error}</p>}
+        {ocpInstallEnabled && (
+          <InstallClusterPanel
+            httpsEnabled={httpsEnabled}
+            generatedAt={configPreview?.installConfigFile ? configPreview : null}
+          />
+        )}
       </div>
     </PageSection>
+  );
+}
+
+const OCP_INSTALL_POLL_MS = 5000;
+const OCP_INSTALL_ACTIVE = new Set(['waiting', 'runner-silent', 'running']);
+const OCP_INSTALL_LABELS = {
+  none: 'No install has been requested.',
+  waiting: 'Waiting for the edge host runner to pick up the request.',
+  'runner-silent': 'The edge host runner has not answered.',
+  running: 'The install play is running on the edge host.',
+  succeeded: 'The install play finished.',
+  failed: 'The install play failed.',
+  rejected: 'The edge host runner rejected the request.',
+  unknown: 'No record of this install request was found.'
+};
+
+async function fetchInstallState() {
+  const response = await fetch('/api/v1/ocp-install');
+  const body = await response.json();
+  if (!response.ok) throw new Error(body.error || `Install status returned HTTP ${response.status}.`);
+  return body;
+}
+
+// Shown only when the UI service sets OCP_INSTALL_ENABLED=1. The button
+// writes a request file after the server re-checks the generated files.
+// The root runner on the edge host runs the install play and writes the
+// status and log this panel polls. The UI never runs the install.
+function InstallClusterPanel({ httpsEnabled, generatedAt }) {
+  const [state, setState] = useState(null);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const [tick, setTick] = useState(0);
+  const refresh = useCallback(() => setTick((value) => value + 1), []);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchInstallState()
+      .then((body) => {
+        if (!cancelled) setState(body);
+      })
+      .catch((fetchError) => {
+        if (!cancelled) setError(fetchError.message);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tick, generatedAt]);
+
+  const runState = state?.status?.state || 'none';
+  const active = OCP_INSTALL_ACTIVE.has(runState);
+  useEffect(() => {
+    if (!active) return undefined;
+    const timer = setInterval(refresh, OCP_INSTALL_POLL_MS);
+    return () => clearInterval(timer);
+  }, [active, refresh]);
+
+  if (!state) return null;
+  if (state.enabled === false) {
+    return (
+      <Card isPlain className="pf-v6-u-mt-lg" aria-label="Install the cluster">
+        <CardBody><p>The OpenShift install button is off on this host.</p></CardBody>
+      </Card>
+    );
+  }
+
+  const start = async () => {
+    if (!window.confirm('Start the OpenShift cluster install on the edge host with the generated files?')) return;
+    setBusy(true);
+    setError('');
+    try {
+      const response = await fetch('/api/v1/ocp-install', { method: 'POST' });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error || `Install request failed (HTTP ${response.status}).`);
+      refresh();
+    } catch (postError) {
+      setError(postError.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const cancel = async () => {
+    const requestId = state?.status?.requestId;
+    if (!requestId) return;
+    setBusy(true);
+    try {
+      await fetch(`/api/v1/ocp-install?requestId=${encodeURIComponent(requestId)}`, { method: 'DELETE' });
+      refresh();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const status = state.status || {};
+  const canStart = state.ready && httpsEnabled && !state.busy && !busy;
+  let hint = '';
+  if (!httpsEnabled) hint = 'Cluster installs are started only over HTTPS.';
+  else if (!state.ready) hint = state.readyMessage || 'Generate the Ansible files first.';
+  else if (state.busy) hint = state.busy;
+
+  return (
+    <Card isPlain className="pf-v6-u-mt-lg" aria-label="Install the cluster">
+      <CardHeader><Title headingLevel="h3">Install the cluster</Title></CardHeader>
+      <CardBody>
+        <p>
+          The edge host runs the install play with the files above. The shared edge password stays on the
+          host; nothing secret is sent from this page.
+        </p>
+        <div className="workflow-actions pf-v6-u-pt-md">
+          <Button variant="primary" onClick={start} isDisabled={!canStart}>
+            {busy ? 'Requesting...' : 'Install cluster'}
+          </Button>
+          {(runState === 'waiting' || runState === 'runner-silent') && (
+            <Button variant="secondary" onClick={cancel} isDisabled={busy}>Withdraw request</Button>
+          )}
+        </div>
+        {hint && <p className="workflow-action-status">{hint}</p>}
+        {error && <p role="alert" className="yaml-review-error">{error}</p>}
+        <p role="status" className="workflow-action-status" data-install-state={runState}>
+          <strong>{OCP_INSTALL_LABELS[runState] || runState}</strong>
+          {status.message ? ` ${status.message}` : ''}
+          {status.exit_code !== undefined && status.exit_code !== null ? ` Exit code ${status.exit_code}.` : ''}
+        </p>
+        {status.logTail ? (
+          <pre className="yaml-preview" aria-label="Install log" style={{ maxHeight: '24rem', overflow: 'auto' }}>
+            {status.logTail}
+          </pre>
+        ) : null}
+        {status.logPath && <p className="workflow-action-status">Full log: {status.logPath} in the Ansible workspace.</p>}
+      </CardBody>
+    </Card>
   );
 }
 

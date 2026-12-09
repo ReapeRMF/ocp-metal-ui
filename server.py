@@ -23,6 +23,8 @@ from urllib.parse import parse_qs, unquote, urljoin, urlparse
 import psycopg
 from psycopg.rows import dict_row
 
+import ocp_install
+
 
 APP_DIR = Path(__file__).resolve().parent
 DIST_DIR = APP_DIR / "dist"
@@ -37,6 +39,9 @@ BUNDLED_PULL_SECRET_FILE = Path(
 VAULT_PASSWORD_FILE = Path(os.environ.get("VAULT_PASSWORD_FILE", "/vault/password"))
 TLS_CERT_FILE = os.environ.get("TLS_CERT_FILE")
 TLS_KEY_FILE = os.environ.get("TLS_KEY_FILE")
+# The Install button. Off and hidden unless the service sets
+# OCP_INSTALL_ENABLED=1. The edge host runner has its own root-only flag.
+OCP_INSTALL_ENABLED = ocp_install.enabled()
 MAX_REQUEST_BYTES = 5 * 1024 * 1024
 ANSIBLE_OUTPUT_SUBDIR = "ocp-metal-ui"
 ANSIBLE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -1866,8 +1871,12 @@ class ApiHandler(BaseHTTPRequestHandler):
                     ),
                     "redfishEndpoints": settings["redfish_endpoints"],
                     "httpsEnabled": bool(TLS_CERT_FILE and TLS_KEY_FILE),
+                    "ocpInstallEnabled": OCP_INSTALL_ENABLED,
                 },
             )
+            return
+        if path == "/api/v1/ocp-install":
+            self.ocp_install_state()
             return
         if path == "/api/v1/install-secrets":
             try:
@@ -1928,6 +1937,10 @@ class ApiHandler(BaseHTTPRequestHandler):
                     "Configure the UI certificate and key before retrieving BMC inventory."
                 },
             )
+            return
+        if path == "/api/v1/ocp-install":
+            self.discard_body()
+            self.request_ocp_install()
             return
         if path in _INSTALL_SECRET_POSTS and not isinstance(self.connection, ssl.SSLSocket):
             self.discard_body()
@@ -2057,6 +2070,9 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         path = urlparse(self.path).path
+        if path == "/api/v1/ocp-install":
+            self.cancel_ocp_install()
+            return
         match = re.fullmatch(r"/api/v1/nodes/([^/]+)", path)
         if not match:
             self.send_json(404, {"error": "Not found."})
@@ -2780,6 +2796,100 @@ class ApiHandler(BaseHTTPRequestHandler):
         }
         return yaml_dump(inventory) + "\n"
 
+    def _ocp_install_setting(self, key):
+        with connect_database() as connection:
+            row = connection.execute(
+                "SELECT value_json FROM app_settings WHERE key = ?", (key,)
+            ).fetchone()
+        return json.loads(row["value_json"]) if row else None
+
+    def _save_ocp_install_setting(self, key, value):
+        with connect_database() as connection:
+            connection.execute(
+                "INSERT INTO app_settings (key, value_json) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+                (key, json.dumps(value)),
+            )
+
+    def ocp_install_state(self):
+        if not OCP_INSTALL_ENABLED:
+            self.send_json(200, {"enabled": False})
+            return
+        workspace = ANSIBLE_WORKING_DIR.resolve()
+        try:
+            recorded = self._ocp_install_setting("ocp_install_files")
+            requested = (parse_qs(urlparse(self.path).query).get("requestId") or [None])[0]
+            last = requested or self._ocp_install_setting("ocp_install_last_request")
+            ready_message = ""
+            try:
+                files = ocp_install.verify(workspace, recorded)
+            except ocp_install.InstallRequestError as error:
+                files = None
+                ready_message = str(error)
+            self.send_json(
+                200,
+                {
+                    "enabled": True,
+                    "ready": files is not None,
+                    "readyMessage": ready_message,
+                    "files": files,
+                    "busy": ocp_install.busy(workspace, last),
+                    "httpsRequired": not isinstance(self.connection, ssl.SSLSocket),
+                    "status": ocp_install.read_status(workspace, last),
+                },
+            )
+        except psycopg.Error:
+            self.send_json(500, {"error": "Database operation failed."})
+
+    def request_ocp_install(self):
+        if not OCP_INSTALL_ENABLED:
+            self.send_json(
+                403,
+                {"error": "The OpenShift install button is off. Set OCP_INSTALL_ENABLED=1 on the UI service to use it."},
+            )
+            return
+        if not isinstance(self.connection, ssl.SSLSocket):
+            self.send_json(426, {"error": "Cluster installs are started only over HTTPS."})
+            return
+        workspace = ANSIBLE_WORKING_DIR.resolve()
+        try:
+            last = self._ocp_install_setting("ocp_install_last_request")
+            reason = ocp_install.busy(workspace, last)
+            if reason:
+                raise ocp_install.InstallRequestError(reason)
+            files = ocp_install.verify(workspace, self._ocp_install_setting("ocp_install_files"))
+            request = ocp_install.write_request(workspace, files)
+            self._save_ocp_install_setting("ocp_install_last_request", request["request_id"])
+            self.send_json(
+                202,
+                {
+                    "requestId": request["request_id"],
+                    "requestedAt": request["requested_at"],
+                    "files": request["files"],
+                    "status": ocp_install.read_status(workspace, request["request_id"]),
+                },
+            )
+        except ocp_install.InstallRequestError as error:
+            self.send_json(error.status, {"error": str(error)})
+        except psycopg.Error:
+            self.send_json(500, {"error": "Database operation failed."})
+        except OSError as error:
+            self.send_json(500, {"error": f"Unable to write the install request: {error.strerror}"})
+
+    def cancel_ocp_install(self):
+        if not OCP_INSTALL_ENABLED:
+            self.send_json(403, {"error": "The OpenShift install button is off."})
+            return
+        try:
+            removed = ocp_install.cancel_request(
+                ANSIBLE_WORKING_DIR.resolve(),
+                (parse_qs(urlparse(self.path).query).get("requestId") or [None])[0],
+            )
+        except ocp_install.InstallRequestError as error:
+            self.send_json(error.status, {"error": str(error)})
+            return
+        self.send_json(200, {"cancelled": removed})
+
     def commit_ansible_files(self, payload):
         destination = payload.get("outputDirectory") if isinstance(payload, dict) else None
         destination_path, working_root = validate_output_directory(destination)
@@ -2867,7 +2977,15 @@ class ApiHandler(BaseHTTPRequestHandler):
             )
             install_config_file = str(install_path)
             agent_config_file = str(agent_path)
+            try:
+                ocp_install_files = ocp_install.record(
+                    working_root, install_path, agent_path, output_root / "inventory.yml"
+                )
+            except ocp_install.InstallRequestError as error:
+                ocp_install_files = None
+                install_files_message = f"The Install button cannot use these files: {error}"
         else:
+            ocp_install_files = None
             remove_install_configs(destination_path)
             if not preview["configPreviewError"] and preview["installConfig"]:
                 install_files_message = install_files_gap_message(
@@ -2891,6 +3009,13 @@ class ApiHandler(BaseHTTPRequestHandler):
                 "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
                 (json.dumps(str(destination_path)),),
             )
+            # What the Install button may send: the files written above and
+            # their hashes. A later generate without install files clears it.
+            connection.execute(
+                "INSERT INTO app_settings (key, value_json) VALUES ('ocp_install_files', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+                (json.dumps(ocp_install_files),),
+            )
         self.send_json(
             200,
             {
@@ -2904,6 +3029,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 "installConfigFile": install_config_file,
                 "agentConfigFile": agent_config_file,
                 "installFilesMessage": install_files_message,
+                "ocpInstallReady": bool(ocp_install_files),
             },
         )
 
