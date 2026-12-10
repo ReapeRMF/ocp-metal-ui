@@ -231,7 +231,11 @@ export default function App() {
 
   const [blueprint, setBlueprint] = useState(DEFAULT_BLUEPRINT);
   const blueprintRef = useRef(blueprint);
-  blueprintRef.current = blueprint;
+  // Keep the ref current for callbacks. Writing it during render breaks the
+  // react-hooks/refs rule. This effect is declared before the effects that read it.
+  useEffect(() => {
+    blueprintRef.current = blueprint;
+  }, [blueprint]);
   const [redfishEndpoints, setRedfishEndpoints] = useState([]);
   const [httpsEnabled, setHttpsEnabled] = useState(false);
   const [isSavingConfiguration, setIsSavingConfiguration] = useState(false);
