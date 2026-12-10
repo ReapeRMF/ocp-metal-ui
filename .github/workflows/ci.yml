@@ -1,0 +1,79 @@
+name: CI
+
+# Runs on pull requests to main only. There is no push trigger, so a branch
+# push without a PR costs nothing. Draft PRs are skipped. Marking a draft
+# ready for review starts the run (ready_for_review is not a default type).
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+# One run per PR. A newer push cancels the older run.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Backend tests
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      # The API tests need a real PostgreSQL. A service container is free
+      # and starts in seconds, so they run in CI instead of being skipped.
+      postgres:
+        image: docker.io/library/postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
+        env:
+          POSTGRES_USER: ocp_metal_ui
+          POSTGRES_PASSWORD: ci-only-not-a-secret
+          POSTGRES_DB: ocp_metal_ui
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ocp_metal_ui"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://ocp_metal_ui:ci-only-not-a-secret@127.0.0.1:5432/ocp_metal_ui
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          # Same major as Containerfile.airgap (python:3.13-alpine).
+          python-version: "3.13"
+      - name: Install test dependencies
+        # cryptography and psycopg match Containerfile.airgap. PyYAML and
+        # ansible-core are imported only by the tests (vault and render checks).
+        run: >-
+          python -m pip install
+          'cryptography==50.0.0'
+          'psycopg[binary]==3.3.8'
+          'PyYAML==6.0.2'
+          'ansible-core==2.18.1'
+      - name: Backend tests
+        # 4 tests need the separate ocp-ansible-playbooks checkout and skip
+        # with a reason here. See tests/test_server.py (OCP_ANSIBLE_PLAYBOOKS_DIR).
+        # Same command as `npm run test:backend`, without needing Node here.
+        run: python -m unittest discover -s tests -v
+
+  frontend:
+    name: Lint and build
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - name: eslint
+        run: npm run lint
+      - name: vite build
+        run: npm run build

@@ -16,6 +16,23 @@ import server
 
 NODE_UUID = "8a4f91c2-38d1-4bda-912c-bbfa47821001"
 
+# Four tests compare the UI with the ocp-ansible-playbooks checkout, a separate
+# repository. Point OCP_ANSIBLE_PLAYBOOKS_DIR at its playbooks/ directory. There
+# is no default. When the variable is unset or empty, or the directory does not
+# hold the marker file render_agent_install.yml, those tests skip with a reason.
+# CI has no copy of that repository.
+_PLAYBOOKS_ENV = (os.environ.get("OCP_ANSIBLE_PLAYBOOKS_DIR") or "").strip()
+PLAYBOOKS_DIR = Path(_PLAYBOOKS_ENV) if _PLAYBOOKS_ENV else None
+_PLAYBOOKS_MARKER = "render_agent_install.yml"
+needs_playbooks_checkout = unittest.skipUnless(
+    PLAYBOOKS_DIR is not None
+    and PLAYBOOKS_DIR.is_dir()
+    and (PLAYBOOKS_DIR / _PLAYBOOKS_MARKER).is_file(),
+    "needs the ocp-ansible-playbooks checkout: set OCP_ANSIBLE_PLAYBOOKS_DIR to "
+    "its playbooks/ directory (it must contain render_agent_install.yml); "
+    "not available in CI",
+)
+
 
 class ApiTests(unittest.TestCase):
     def setUp(self):
@@ -1179,14 +1196,13 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(status, 202, body)
         return node_uuid
 
+    @needs_playbooks_checkout
     def test_publish_round_trips_into_install_yaml_and_the_database_keeps_the_facts(self):
         import sys
 
         import yaml
 
-        playbooks = Path(
-            "/home/dstratfo/git-repos/ansible/ocp-ansible-playbooks/playbooks"
-        )
+        playbooks = PLAYBOOKS_DIR
         sys.path.insert(0, str(playbooks / "tests"))
         from test_agent_install import agent_hosts, render_templates
 
@@ -1477,14 +1493,13 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(blueprint["apiVip"], "")
         self.assertEqual(blueprint["ingressVip"], "")
 
+    @needs_playbooks_checkout
     def test_partial_inventory_publishes_and_the_install_filter_requires_three_masters(self):
         import sys
 
         import yaml
 
-        playbooks = Path(
-            "/home/dstratfo/git-repos/ansible/ocp-ansible-playbooks/playbooks"
-        )
+        playbooks = PLAYBOOKS_DIR
         sys.path.insert(0, str(playbooks / "filter_plugins"))
         from agent_install import agent_hosts
 
@@ -1650,17 +1665,15 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(status, 400, body)
         self.assertIn("rendezvous host must be a master", json.loads(body)["error"])
 
+    @needs_playbooks_checkout
     def test_bundled_install_filter_matches_the_playbook_filter(self):
         bundled = Path(server.__file__).resolve().parent / "agent_install.py"
-        playbook = Path(
-            "/home/dstratfo/git-repos/ansible/ocp-ansible-playbooks/playbooks/filter_plugins/agent_install.py"
-        )
+        playbook = PLAYBOOKS_DIR / "filter_plugins" / "agent_install.py"
         self.assertEqual(bundled.read_bytes(), playbook.read_bytes())
 
+    @needs_playbooks_checkout
     def test_render_play_can_read_saved_install_secret_files(self):
-        playbook = Path(
-            "/home/dstratfo/git-repos/ansible/ocp-ansible-playbooks/playbooks/render_agent_install.yml"
-        ).read_text()
+        playbook = (PLAYBOOKS_DIR / "render_agent_install.yml").read_text()
         self.assertIn("ocp_install_pull_secret_file", playbook)
         self.assertIn("ocp_install_ssh_public_key_file", playbook)
         self.assertIn("ocp_pre_install_pull_secret_contents | default('') | length == 0", playbook)
