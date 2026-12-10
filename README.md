@@ -8,14 +8,14 @@ One container serves the PatternFly UI and its API. The operator reviews discove
 
 | Where | Address | Port |
 | --- | --- | --- |
-| Host installed from the external boot drive | `205.28.113.35` (`genesisIp`) | `3003` |
+| Host installed from the external boot drive | `192.0.2.35` (`genesisIp`) | `3003` |
 | This workstation | `127.0.0.1` | `18080` |
 
 Port 3003 is the UI on the installed host. Semaphore on that host uses port 3000. The hardware collector on that host uses port 5000 and forwards reports to `http://127.0.0.1:3003`. Boot files are served by httpd on port 80.
 
 The workstation container is a separate process. Open it at `https://edge.ocp.internal:18080`. The certificate name is `edge.ocp.internal`.
 
-`./airgap-deploy-bundle.sh` defaults to the installed host: bind `205.28.113.35`, port `3003`. For the workstation:
+`./airgap-deploy-bundle.sh` defaults to the installed host: bind `192.0.2.35`, port `3003`. For the workstation:
 
 ```sh
 BIND_ADDRESS=127.0.0.1 HOST_PORT=18080 ./airgap-deploy-bundle.sh
@@ -137,13 +137,13 @@ Initial defaults, written when the database is first created:
 | --- | --- |
 | `clusterName` | `ocp-baremetal` |
 | `baseDomain` | `ocp.internal` |
-| `machineNetworkCidr` | `205.28.113.0/24` |
-| `networkGateway` | `205.28.113.1` |
-| `dnsServers` | `205.28.113.35` |
+| `machineNetworkCidr` | `192.0.2.0/24` |
+| `networkGateway` | `192.0.2.1` |
+| `dnsServers` | `192.0.2.35` |
 | `genesisHostname` | `edge` |
-| `genesisIp` | `205.28.113.35` |
+| `genesisIp` | `192.0.2.35` |
 | `genesisNic` | `eno5` |
-| `mgmtNetworkCidr` | `205.28.114.0/24` |
+| `mgmtNetworkCidr` | `198.51.100.0/24` |
 | `mgmtVlan` | `280` |
 | `mgmtDc01Octet` | `6` |
 | `mgmtDc02Octet` | `7` |
