@@ -338,6 +338,7 @@ $ENGINE run -d \
   -v "$(dirname "$UI_DATABASE_ENV_FILE")/empty:/data:Z" \
   -v "$ANSIBLE_HOST_DIR:/ansible:Z" \
   -e ANSIBLE_WORKING_DIR=/ansible \
+  -e "OCP_INSTALL_ENABLED=${OCP_INSTALL_ENABLED:-0}" \
   "${TLS_ARGS[@]}" \
   "${VAULT_ARGS[@]}" \
   localhost/ocp-metal-ui-engine:latest
