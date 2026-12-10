@@ -565,12 +565,12 @@ class ApiTests(unittest.TestCase):
         self.assertIn('"bondVlanId": "281"', host_vars)
         self.assertNotIn("cluster_blueprint", group_vars)
         self.assertIn('"clusterName": "new-cluster"', group_vars)
-        self.assertIn('"machineNetworkCidr": "205.28.113.0/24"', group_vars)
+        self.assertIn('"machineNetworkCidr": "192.0.2.0/24"', group_vars)
         self.assertIn('"genesisHostname": "edge"', group_vars)
-        self.assertIn('"genesisIp": "205.28.113.35"', group_vars)
+        self.assertIn('"genesisIp": "192.0.2.35"', group_vars)
         self.assertIn('"genesisNic": "eno5"', group_vars)
-        self.assertIn('"networkGateway": "205.28.113.1"', group_vars)
-        self.assertIn('"mgmtNetworkCidr": "205.28.114.0/24"', group_vars)
+        self.assertIn('"networkGateway": "192.0.2.1"', group_vars)
+        self.assertIn('"mgmtNetworkCidr": "198.51.100.0/24"', group_vars)
         self.assertIn('"mgmtVlan": "280"', group_vars)
         self.assertNotIn("mgmtDc01", group_vars)
         self.assertNotIn("mgmtDc02", group_vars)
@@ -578,7 +578,7 @@ class ApiTests(unittest.TestCase):
         self.assertNotIn("isc_dhcpd_start_ip", group_vars)
         self.assertNotIn("bastionHostname", group_vars)
         self.assertNotIn("bastionIp", group_vars)
-        self.assertIn('"dnsServers":\n  - "205.28.113.35"', group_vars)
+        self.assertIn('"dnsServers":\n  - "192.0.2.35"', group_vars)
 
     def test_retired_bastion_blueprint_keys_move_to_genesis_keys(self):
         with server.connect_database() as connection:
@@ -589,7 +589,7 @@ class ApiTests(unittest.TestCase):
                         {
                             "clusterName": "kept-cluster",
                             "bastionHostname": "edge-genesis",
-                            "bastionIp": "205.28.113.36",
+                            "bastionIp": "192.0.2.36",
                         }
                     ),
                 ),
@@ -599,7 +599,7 @@ class ApiTests(unittest.TestCase):
         blueprint = json.loads(body)["blueprint"]
         self.assertEqual(blueprint["clusterName"], "kept-cluster")
         self.assertEqual(blueprint["genesisHostname"], "edge-genesis")
-        self.assertEqual(blueprint["genesisIp"], "205.28.113.36")
+        self.assertEqual(blueprint["genesisIp"], "192.0.2.36")
         self.assertNotIn("bastionHostname", blueprint)
         self.assertNotIn("bastionIp", blueprint)
 
@@ -632,7 +632,7 @@ class ApiTests(unittest.TestCase):
                 ).fetchone()["value_json"]
             )
         self.assertEqual(stored["genesisHostname"], "edge-genesis")
-        self.assertEqual(stored["genesisIp"], "205.28.113.36")
+        self.assertEqual(stored["genesisIp"], "192.0.2.36")
         self.assertNotIn("bastionHostname", stored)
         self.assertNotIn("bastionIp", stored)
 
@@ -651,7 +651,7 @@ class ApiTests(unittest.TestCase):
                 "preferences": {placeholder_uuid: {"ansibleHost": "control-01"}},
                 "blueprint": {
                     "bastionHostname": "edge-genesis",
-                    "bastionIp": "205.28.113.36",
+                    "bastionIp": "192.0.2.36",
                 },
             },
         )
@@ -660,7 +660,7 @@ class ApiTests(unittest.TestCase):
             server.ANSIBLE_WORKING_DIR / "ocp-metal-ui" / "group_vars" / "ocp.yml"
         ).read_text()
         self.assertIn('"genesisHostname": "edge-genesis"', group_vars)
-        self.assertIn('"genesisIp": "205.28.113.36"', group_vars)
+        self.assertIn('"genesisIp": "192.0.2.36"', group_vars)
         self.assertNotIn("bastionHostname", group_vars)
         self.assertNotIn("bastionIp", group_vars)
 
@@ -745,8 +745,8 @@ class ApiTests(unittest.TestCase):
                     json.dumps(
                         {
                             "clusterName": "kept-cluster",
-                            "mgmtDc01Ip": "205.28.114.16",
-                            "mgmtDc02Ip": "205.28.114.17",
+                            "mgmtDc01Ip": "198.51.100.16",
+                            "mgmtDc02Ip": "198.51.100.17",
                         }
                     ),
                 ),
@@ -1197,7 +1197,7 @@ class ApiTests(unittest.TestCase):
                 "role": "master",
                 "rendezvous": True,
                 "ipv4LastOctet": "011",
-                "current_ip": "205.28.113.99",
+                "current_ip": "192.0.2.99",
                 "serial": "NODE-SERIAL-01",
                 "rootDisk": "NVME-C1",
                 "nics": [("eno5", "52:54:00:AA:00:05"), ("eno6", "52:54:00:11:00:06")],
@@ -1291,12 +1291,12 @@ class ApiTests(unittest.TestCase):
                     "clusterName": "ocp-baremetal",
                     "baseDomain": "ocp.internal",
                     "controlPlaneTopology": "HighlyAvailable",
-                    "machineNetworkCidr": "205.28.113.0/24",
-                    "networkGateway": "205.28.113.1",
-                    "dnsServers": ["205.28.113.35"],
-                    "ntpServers": ["205.28.113.35"],
-                    "apiVip": "205.28.113.2",
-                    "ingressVip": "205.28.113.3",
+                    "machineNetworkCidr": "192.0.2.0/24",
+                    "networkGateway": "192.0.2.1",
+                    "dnsServers": ["192.0.2.35"],
+                    "ntpServers": ["192.0.2.35"],
+                    "apiVip": "192.0.2.2",
+                    "ingressVip": "192.0.2.3",
                     "caCertBundle": "TEST-CA",
                     "pullSecret": "must-not-export",
                     "vaultPassword": "must-not-export",
@@ -1330,8 +1330,8 @@ class ApiTests(unittest.TestCase):
         self.assertNotIn("vaultPassword", published)
 
         group = yaml.safe_load((output_root / "group_vars" / "ocp.yml").read_text())
-        self.assertEqual(group["apiVip"], "205.28.113.2")
-        self.assertEqual(group["ingressVip"], "205.28.113.3")
+        self.assertEqual(group["apiVip"], "192.0.2.2")
+        self.assertEqual(group["ingressVip"], "192.0.2.3")
         self.assertEqual(group["clusterName"], "ocp-baremetal")
         self.assertNotIn("mgmtDc01Octet", group)
 
@@ -1357,13 +1357,13 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(by_file["control-01"]["role"], "master")
         self.assertIs(by_file["control-01"]["rendezvous"], True)
         self.assertEqual(by_file["control-01"]["ipv4LastOctet"], "11")
-        self.assertEqual(by_file["control-01"]["ipv4_ip"], "205.28.113.11")
+        self.assertEqual(by_file["control-01"]["ipv4_ip"], "192.0.2.11")
         self.assertEqual(by_file["control-01"]["ipa_inventory"]["interfaces"][0]["mac_address"], "52:54:00:AA:00:05")
         self.assertEqual(by_file["control-02"]["node_preferences"]["bondNics"], ["eno5", "eno6"])
         self.assertIs(by_file["control-02"]["node_preferences"]["bondVlanEnabled"], False)
         self.assertIs(by_file["control-03"]["node_preferences"]["singleVlanEnabled"], False)
         self.assertEqual(by_file["worker-01"]["role"], "worker")
-        self.assertEqual(by_file["worker-01"]["ipv4_ip"], "205.28.113.14")
+        self.assertEqual(by_file["worker-01"]["ipv4_ip"], "192.0.2.14")
         self.assertEqual(
             yaml.safe_load((output_root / "host_vars" / "dc01.yml").read_text()),
             {"ipv4LastOctet": "6"},
@@ -1372,8 +1372,8 @@ class ApiTests(unittest.TestCase):
         status, body, _ = self.request("GET", "/api/v1/config")
         self.assertEqual(status, 200, body)
         stored_blueprint = json.loads(body)["blueprint"]
-        self.assertEqual(stored_blueprint["apiVip"], "205.28.113.2")
-        self.assertEqual(stored_blueprint["ingressVip"], "205.28.113.3")
+        self.assertEqual(stored_blueprint["apiVip"], "192.0.2.2")
+        self.assertEqual(stored_blueprint["ingressVip"], "192.0.2.3")
         status, body, _ = self.request("GET", "/api/v1/nodes")
         self.assertEqual(status, 200, body)
         stored = {node["uuid"]: node for node in json.loads(body)}
@@ -1387,19 +1387,19 @@ class ApiTests(unittest.TestCase):
         result = agent_hosts({"blueprint": group, "hosts": loaded_hosts})
         self.assertTrue(result["ok"], result["error"])
         self.assertEqual(result["platform"], "baremetal")
-        self.assertEqual(result["rendezvous_ip"], "205.28.113.11")
-        self.assertEqual(result["api_vips"], ["205.28.113.2"])
-        self.assertEqual(result["ingress_vips"], ["205.28.113.3"])
+        self.assertEqual(result["rendezvous_ip"], "192.0.2.11")
+        self.assertEqual(result["api_vips"], ["192.0.2.2"])
+        self.assertEqual(result["ingress_vips"], ["192.0.2.3"])
         rendered = render_templates(result)
         install_config = yaml.safe_load(rendered["install-config.yaml"])
         agent_config = yaml.safe_load(rendered["agent-config.yaml"])
-        self.assertEqual(install_config["platform"]["baremetal"]["apiVIPs"], ["205.28.113.2"])
-        self.assertEqual(install_config["platform"]["baremetal"]["ingressVIPs"], ["205.28.113.3"])
+        self.assertEqual(install_config["platform"]["baremetal"]["apiVIPs"], ["192.0.2.2"])
+        self.assertEqual(install_config["platform"]["baremetal"]["ingressVIPs"], ["192.0.2.3"])
         self.assertEqual(install_config["controlPlane"]["replicas"], 3)
         self.assertEqual(install_config["compute"][0]["replicas"], 1)
         self.assertIn("TEST-CA", rendered["install-config.yaml"])
         self.assertIn('{"auths":{}}', rendered["install-config.yaml"])
-        self.assertEqual(agent_config["rendezvousIP"], "205.28.113.11")
+        self.assertEqual(agent_config["rendezvousIP"], "192.0.2.11")
         recovered = {item["hostname"]: item for item in agent_config["hosts"]}
         self.assertEqual(recovered["control-01"]["role"], "master")
         self.assertEqual(recovered["control-01"]["rootDeviceHints"]["serialNumber"], "NVME-C1")
@@ -1407,7 +1407,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(recovered["control-01"]["networkConfig"]["interfaces"][1]["name"], "eno5.281")
         self.assertEqual(
             recovered["control-01"]["networkConfig"]["interfaces"][1]["ipv4"]["address"][0]["ip"],
-            "205.28.113.11",
+            "192.0.2.11",
         )
         self.assertEqual(recovered["control-02"]["networkConfig"]["interfaces"][2]["name"], "bond0")
         self.assertEqual(
@@ -1513,8 +1513,8 @@ class ApiTests(unittest.TestCase):
                 },
                 "blueprint": {
                     "controlPlaneTopology": "HighlyAvailable",
-                    "apiVip": "205.28.113.2",
-                    "ingressVip": "205.28.113.3",
+                    "apiVip": "192.0.2.2",
+                    "ingressVip": "192.0.2.3",
                 },
             },
         )
@@ -1799,8 +1799,8 @@ class ApiTests(unittest.TestCase):
                     "clusterName": "ocp-baremetal",
                     "baseDomain": "ocp.internal",
                     "controlPlaneTopology": "SingleNode",
-                    "machineNetworkCidr": "205.28.113.0/24",
-                    "networkGateway": "205.28.113.1",
+                    "machineNetworkCidr": "192.0.2.0/24",
+                    "networkGateway": "192.0.2.1",
                     "pullSecret": "must-not-export",
                     "vaultPassword": "must-not-export",
                 },
@@ -1833,7 +1833,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(written_install["fips"], True)
         self.assertIn("edge.ocp.internal", written_install["imageDigestSources"][0]["mirrors"][0])
         self.assertEqual(written_agent["kind"], "AgentConfig")
-        self.assertEqual(written_agent["rendezvousIP"], "205.28.113.11")
+        self.assertEqual(written_agent["rendezvousIP"], "192.0.2.11")
         self.assertEqual(written_agent["hosts"][0]["hostname"], "control-01")
         self.assertEqual(written_agent["hosts"][0]["role"], "master")
         self.assertEqual(
@@ -1959,8 +1959,8 @@ class ApiTests(unittest.TestCase):
                 "clusterName": "ocp-baremetal",
                 "baseDomain": "ocp.internal",
                 "controlPlaneTopology": "SingleNode",
-                "machineNetworkCidr": "205.28.113.0/24",
-                "networkGateway": "205.28.113.1",
+                "machineNetworkCidr": "192.0.2.0/24",
+                "networkGateway": "192.0.2.1",
             },
         }
         with patch.object(server, "BUNDLED_PULL_SECRET_FILE", bundled_path):
