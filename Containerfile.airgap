@@ -1,4 +1,10 @@
-FROM docker.io/library/python:3.13-alpine
+# Red Hat UBI 9 minimal, pinned by digest (David, Dec 9 2026: UBI9 except
+# where Stream 9 is needed). Every package below comes from the free UBI 9
+# repos, so the build needs no Red Hat entitlement.
+# Refresh: skopeo inspect --format '{{.Digest}}' docker://registry.access.redhat.com/ubi9/ubi-minimal:latest
+# build-the-builder records the version in pins/versions.yml (python_ui_version)
+# and pins/catalog.yml (build_bases).
+FROM registry.access.redhat.com/ubi9/ubi-minimal@sha256:597d58634e145d840c1508f8c4997e4b3e3a946447f50ab45324ebfcc4769e69
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -6,13 +12,19 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-RUN apk add --no-cache openssh-keygen \
-    && addgroup -S -g 10001 app \
-    && adduser -S -D -H -u 10001 -G app app \
+# python3.12 from the UBI AppStream repo (the platform python3 is 3.9).
+# openssh provides ssh-keygen for the install-secrets SSH key. shadow-utils
+# provides useradd.
+# hadolint ignore=DL3041
+RUN microdnf -y install --nodocs --setopt=install_weak_deps=0 \
+        python3.12 python3.12-pip openssh shadow-utils \
+    && microdnf clean all \
+    && groupadd -r -g 10001 app \
+    && useradd -r -u 10001 -g app -M -d /app -s /sbin/nologin app \
     && mkdir -p /data /ansible \
     && chown 10001:10001 /data /ansible
 
-RUN pip install --no-cache-dir "cryptography==50.0.0" "psycopg[binary]==3.3.8"
+RUN python3.12 -m pip install --no-cache-dir "cryptography==50.0.0" "psycopg[binary]==3.3.8"
 
 COPY --chown=10001:10001 server.py /app/server.py
 COPY --chown=10001:10001 agent_install.py /app/agent_install.py
@@ -29,4 +41,4 @@ VOLUME ["/data", "/ansible"]
 EXPOSE 8080
 USER 10001:10001
 
-CMD ["python3", "/app/server.py"]
+CMD ["python3.12", "/app/server.py"]
