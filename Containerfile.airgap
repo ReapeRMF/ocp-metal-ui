@@ -15,16 +15,27 @@ WORKDIR /app
 # python3.12 from the UBI AppStream repo (the platform python3 is 3.9).
 # openssh provides ssh-keygen for the install-secrets SSH key. shadow-utils
 # provides useradd.
-# hadolint ignore=DL3041
+# RPM versions are pinned to what the UBI 9 repos served on Dec 21 2026, so a
+# rebuild installs the same packages or fails instead of silently moving on.
+# Refresh: list the current versions with
+#   microdnf repoquery python3.12 python3.12-pip openssh shadow-utils
+# inside the pinned base image, then update the four pins below.
 RUN microdnf -y install --nodocs --setopt=install_weak_deps=0 \
-        python3.12 python3.12-pip openssh shadow-utils \
+        python3.12-3.12.16-2.el9_9 \
+        python3.12-pip-23.2.1-5.el9 \
+        openssh-9.9p1-17.el9_9 \
+        shadow-utils-4.9-17.el9 \
     && microdnf clean all \
     && groupadd -r -g 10001 app \
     && useradd -r -u 10001 -g app -M -d /app -s /sbin/nologin app \
     && mkdir -p /data /ansible \
     && chown 10001:10001 /data /ansible
 
-RUN python3.12 -m pip install --no-cache-dir "cryptography==50.0.0" "psycopg[binary]==3.3.8"
+# Pinned requirements with sha256 hashes (see requirements-airgap.txt).
+# --require-hashes makes pip reject any file whose hash is not listed.
+COPY requirements-airgap.txt /tmp/requirements-airgap.txt
+RUN python3.12 -m pip install --no-cache-dir --require-hashes -r /tmp/requirements-airgap.txt \
+    && rm -f /tmp/requirements-airgap.txt
 
 COPY --chown=10001:10001 server.py /app/server.py
 COPY --chown=10001:10001 agent_install.py /app/agent_install.py
