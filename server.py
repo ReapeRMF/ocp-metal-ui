@@ -2350,36 +2350,6 @@ class ApiHandler(BaseHTTPRequestHandler):
             {"status": "saved", "savedNodes": len(normalized_preferences)},
         )
 
-    def store_inspection(self, payload, path_uuid=None):
-        node_uuid, bmc_address, serial_number, inventory = parse_inspection(payload, path_uuid)
-        now = utc_now()
-        with connect_database() as connection:
-            connection.execute(
-                """
-                INSERT INTO nodes
-                    (uuid, bmc_address, serial_number, inventory_json, source, first_seen, updated_at)
-                VALUES (?, ?, ?, ?, 'ipa', ?, ?)
-                ON CONFLICT(uuid) DO UPDATE SET
-                    bmc_address = excluded.bmc_address,
-                    serial_number = CASE
-                        WHEN excluded.serial_number = '' THEN nodes.serial_number
-                        ELSE excluded.serial_number
-                    END,
-                    inventory_json = excluded.inventory_json,
-                    source = 'ipa',
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    node_uuid,
-                    bmc_address,
-                    serial_number,
-                    json.dumps(inventory, ensure_ascii=False),
-                    now,
-                    now,
-                ),
-            )
-        self.send_json(202, {"uuid": node_uuid, "status": "stored"})
-
     def accept_discovery_report(self, path):
         try:
             self.check_discovery_intake_auth()
