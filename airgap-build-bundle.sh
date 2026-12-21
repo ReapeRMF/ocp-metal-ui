@@ -59,7 +59,7 @@ if ! command -v npm >/dev/null 2>&1; then
   exit 1
 fi
 
-for required_file in package.json package-lock.json Containerfile.airgap server.py agent_install.py pull-secret.json; do
+for required_file in package.json package-lock.json Containerfile.airgap server.py agent_install.py ocp_install.py pull-secret.json; do
   if [ ! -f "$required_file" ]; then
     echo "❌ Error: Required build input is missing: $required_file" >&2
     if [ "$required_file" = "pull-secret.json" ]; then

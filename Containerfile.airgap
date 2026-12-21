@@ -1,5 +1,10 @@
-# python:3.13-alpine manifest list, 2026-11-19
-FROM docker.io/library/python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e
+# Red Hat UBI 9 minimal, pinned by digest (David, Dec 9 2026: UBI9 except
+# where Stream 9 is needed). Every package below comes from the free UBI 9
+# repos, so the build needs no Red Hat entitlement.
+# Refresh: skopeo inspect --format '{{.Digest}}' docker://registry.access.redhat.com/ubi9/ubi-minimal:latest
+# build-the-builder records the version in pins/versions.yml (python_ui_version)
+# and pins/catalog.yml (build_bases).
+FROM registry.access.redhat.com/ubi9/ubi-minimal@sha256:597d58634e145d840c1508f8c4997e4b3e3a946447f50ab45324ebfcc4769e69
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -7,30 +12,44 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# openssh-keygen tracks python:3.13-alpine. An exact apk pin breaks when that tag is rebuilt.
-# hadolint ignore=DL3018
-RUN apk add --no-cache openssh-keygen \
-    && addgroup -S -g 10001 app \
-    && adduser -S -D -H -u 10001 -G app app \
+# python3.12 from the UBI AppStream repo (the platform python3 is 3.9).
+# openssh provides ssh-keygen for the install-secrets SSH key. shadow-utils
+# provides useradd.
+# RPM versions are pinned to what the UBI 9 repos served on Dec 21 2026, so a
+# rebuild installs the same packages or fails instead of silently moving on.
+# Refresh: list the current versions with
+#   microdnf repoquery python3.12 python3.12-pip openssh shadow-utils
+# inside the pinned base image, then update the four pins below.
+RUN microdnf -y install --nodocs --setopt=install_weak_deps=0 \
+        python3.12-3.12.16-2.el9_9 \
+        python3.12-pip-23.2.1-5.el9 \
+        openssh-9.9p1-17.el9_9 \
+        shadow-utils-4.9-17.el9 \
+    && microdnf clean all \
+    && groupadd -r -g 10001 app \
+    && useradd -r -u 10001 -g app -M -d /app -s /sbin/nologin app \
     && mkdir -p /data /ansible \
     && chown 10001:10001 /data /ansible
 
-RUN pip install --no-cache-dir "cryptography==50.0.0" "psycopg[binary]==3.3.8"
+# Pinned requirements with sha256 hashes (see requirements-airgap.txt).
+# --require-hashes makes pip reject any file whose hash is not listed.
+COPY requirements-airgap.txt /tmp/requirements-airgap.txt
+RUN python3.12 -m pip install --no-cache-dir --require-hashes -r /tmp/requirements-airgap.txt \
+    && rm -f /tmp/requirements-airgap.txt
 
 COPY --chown=10001:10001 server.py /app/server.py
 COPY --chown=10001:10001 agent_install.py /app/agent_install.py
+COPY --chown=10001:10001 ocp_install.py /app/ocp_install.py
 COPY --chown=10001:10001 dist/ /app/dist/
-# Vaulted cluster pull secret, written by airgap-build-bundle.sh from
-# pull-secret.json. It is not stored in git. The vault password is mounted
-# at run time. A paste on the Blueprint page stores a different vault file
-# for one workspace.
+# Vaulted cluster pull secret. The vault password is mounted at run time.
+# A paste on the Blueprint page stores a different vault file for one workspace.
 COPY --chown=10001:10001 pull-secret.vault /app/pull-secret.vault
 RUN chmod 600 /app/pull-secret.vault \
     && mkdir -p /vault \
     && chown 10001:10001 /vault /app/pull-secret.vault
 
 VOLUME ["/data", "/ansible"]
-EXPOSE 3003
+EXPOSE 8080
 USER 10001:10001
 
-CMD ["python3", "/app/server.py"]
+CMD ["python3.12", "/app/server.py"]

@@ -3,6 +3,8 @@
 *
 !server.py
 !agent_install.py
+!ocp_install.py
+!requirements-airgap.txt
 !pull-secret.vault
 !dist
 !dist/**
