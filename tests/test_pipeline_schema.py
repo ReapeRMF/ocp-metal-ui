@@ -18,6 +18,10 @@ import pipeline_store
 import server
 
 
+PEM_BEGIN_OPENSSH = "-----BEGIN " + "OPENSSH PRIVATE KEY-----"
+PEM_END_OPENSSH = "-----END " + "OPENSSH PRIVATE KEY-----"
+PEM_BEGIN_RSA = "-----BEGIN " + "RSA PRIVATE KEY-----"
+PEM_END_RSA = "-----END " + "RSA PRIVATE KEY-----"
 NODE_UUID = "8a4f91c2-38d1-4bda-912c-bbfa47821001"
 REPORT_ID = "0b6f1d1e-5a52-4a57-9d7e-3f2c1b0a9e88"
 SYSTEM_UUID = "4c4c4544-0037-3010-8051-b4c04f4d3332"
@@ -451,11 +455,31 @@ class PipelineApiTests(unittest.TestCase):
         ssl_patch.start()
         self.addCleanup(ssl_patch.stop)
         with patch.object(server, "DISCOVERY_INTAKE_TOKEN_FILE", str(token_file)):
+            # Loopback HTTP with the token is allowed by default (design 2.5).
             status, _ = self.request(
                 "POST", "/api/v1/inspections", v1_report(),
                 headers={"Authorization": "Bearer example-intake-token"},
             )
-            self.assertEqual(status, 426)
+            self.assertEqual(status, 202)
+            status, _ = self.request(
+                "POST", "/api/v1/inspections", v1_report(report_id=None),
+                headers={"Authorization": "Bearer wrong"},
+            )
+            self.assertEqual(status, 401)
+            # Loopback HTTP is refused when the operator turns the exception off.
+            with patch.object(server, "DISCOVERY_INTAKE_ALLOW_LOOPBACK_HTTP", False):
+                status, _ = self.request(
+                    "POST", "/api/v1/inspections", v1_report(),
+                    headers={"Authorization": "Bearer example-intake-token"},
+                )
+                self.assertEqual(status, 426)
+            # Non-loopback plain HTTP is always refused when a token is configured.
+            with patch.object(server.ApiHandler, "loopback_intake_allowed", lambda self: False):
+                status, _ = self.request(
+                    "POST", "/api/v1/inspections", v1_report(),
+                    headers={"Authorization": "Bearer example-intake-token"},
+                )
+                self.assertEqual(status, 426)
             self.stop_server()
             self.start_server()
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -478,7 +502,8 @@ class PipelineApiTests(unittest.TestCase):
 
             self.assertEqual(tls_post({}), 401)
             self.assertEqual(tls_post({"Authorization": "Bearer wrong"}), 401)
-            self.assertEqual(tls_post({"Authorization": "Bearer example-intake-token"}), 202)
+            # 200: the same report_id was already stored by the loopback HTTP post.
+            self.assertEqual(tls_post({"Authorization": "Bearer example-intake-token"}), 200)
             # Unreadable token file fails closed.
             with patch.object(server, "DISCOVERY_INTAKE_TOKEN_FILE", str(token_file) + ".missing"):
                 self.assertEqual(tls_post({"Authorization": "Bearer example-intake-token"}), 401)
@@ -564,6 +589,123 @@ class PipelineApiTests(unittest.TestCase):
         )
         _, body = self.request("GET", "/api/v1/jobs")
         self.assertEqual(body["jobs"][0]["status"], "waiting")
+
+
+
+    def test_redaction_is_linear_on_long_runs(self):
+        import time
+
+        n = 128 * 1024
+        samples = [
+            "aB3" * (n // 3),
+            "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ejAxMjM0NTY3ODkrLw==" * (n // 84),
+            'password="' + "a" * n,
+            ("-----BEGIN " + "RSA PRIVATE KEY-----") + "\n" + "abcd" * (n // 4),
+            "://" * (n // 3),
+        ]
+        for sample in samples:
+            start = time.perf_counter()
+            pipeline_store.redact(sample)
+            self.assertLess(time.perf_counter() - start, 0.5)
+
+    def test_redaction_edge_cases(self):
+        self.assertEqual(
+            pipeline_store.redact("password: |\n  hunter2\nnext: 1\n"),
+            "password: [REDACTED]\nnext: 1\n",
+        )
+        self.assertNotIn("defGHI", pipeline_store.redact('{"password": "abc\\"defGHI"}'))
+        self.assertEqual(pipeline_store.redact("https://u:p@w0rd@h.example/x"), "https://[REDACTED]@h.example/x")
+        self.assertEqual(pipeline_store.redact("ansible --password value"), "ansible --password [REDACTED]")
+
+    def test_pem_key_spanning_chunk_boundary_is_redacted(self):
+        rid = "req-pem0-0001"
+        self.write_status(rid, state="succeeded")
+        logs = server.ANSIBLE_WORKING_DIR / "ocp-install-runner" / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        filler = "".join(f"filler line {i:05d} " + "x" * 40 + "\n" for i in range(1400))
+        filler = filler[: 64 * 1024 - 20]
+        filler = filler[: filler.rfind("\n") + 1]
+        filler += "y" * (64 * 1024 - 10 - len(filler.encode())) + "\n"
+        body = "\n".join("SECRETBODYLINE%02dabcdef" % i for i in range(8))
+        text = filler + "" + PEM_BEGIN_OPENSSH + "\n" + body + "\n" + PEM_END_OPENSSH + "\nafter\n"
+        (logs / f"{rid}.redacted.log").write_text(text)
+        self.request("GET", "/api/v1/jobs")
+        _, log = self.request("GET", f"/api/v1/jobs/{rid}/log")
+        joined = "".join(c["content"] for c in log["chunks"])
+        self.assertNotIn("SECRETBODYLINE", joined)
+        self.assertIn("[REDACTED PRIVATE KEY]", joined)
+        self.assertIn("after", joined)
+        self.assertGreater(len(log["chunks"]), 1)
+
+    def test_open_pem_block_is_held_until_closed_across_syncs(self):
+        rid = "req-pem0-0002"
+        self.write_status(rid, state="running", started_at="2099-01-01T00:00:00Z")
+        logs = server.ANSIBLE_WORKING_DIR / "ocp-install-runner" / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        path = logs / f"{rid}.redacted.log"
+        path.write_text("start\n" + PEM_BEGIN_RSA + "\nOPENBODYONE\n")
+        self.request("GET", "/api/v1/jobs")
+        with open(path, "a") as handle:
+            handle.write("OPENBODYTWO\n" + PEM_END_RSA + "\nend\n")
+        self.request("GET", "/api/v1/jobs")
+        _, log = self.request("GET", f"/api/v1/jobs/{rid}/log")
+        joined = "".join(c["content"] for c in log["chunks"])
+        self.assertNotIn("OPENBODY", joined)
+        self.assertIn("end", joined)
+
+    def test_malformed_json_intake_returns_400(self):
+        cases = {
+            "nan": b'{"primary_id": "a", "x": NaN}',
+            "infinity": b'{"primary_id": "a", "x": Infinity}',
+            "nul": b'{"uuid": "8a4f91c2-38d1-4bda-912c-bbfa47821001", "inventory": {}, "hostname": "a\\u0000b"}',
+            "deep": b"[" * 200000 + b"]" * 200000,
+            "surrogate": b'{"uuid": "8a4f91c2-38d1-4bda-912c-bbfa47821001", "inventory": {"a": "\\ud800"}}',
+        }
+        for name, raw in cases.items():
+            with self.subTest(name=name):
+                status, body = self.request("POST", "/api/v1/inspections", raw=raw)
+                self.assertEqual(status, 400, body)
+                self.assertNotIn("codec", body["error"])
+
+    def test_bad_status_file_does_not_break_jobs(self):
+        self.write_status("req-good-0001", state="succeeded")
+        status_dir = server.ANSIBLE_WORKING_DIR / "ocp-install-runner" / "status"
+        (status_dir / "req-nul0-0001.json").write_text(
+            '{"request_id": "req-nul0-0001", "state": "failed", "message": "bad\\u0000message"}'
+        )
+        (status_dir / "req-bad0-00001.json").write_text("{not json")
+        for path in ("/api/v1/jobs", "/api/v1/jobs/req-good-0001", "/api/v1/jobs/req-good-0001/log"):
+            status, body = self.request("GET", path)
+            self.assertEqual(status, 200, (path, body))
+        _, body = self.request("GET", "/api/v1/jobs/req-nul0-0001")
+        self.assertEqual(body["message"], "badmessage")
+
+    def test_withdrawn_pending_request_becomes_cancelled(self):
+        requests = server.ANSIBLE_WORKING_DIR / "ocp-install-requests"
+        requests.mkdir(exist_ok=True)
+        path = requests / "req-0000-0009.json"
+        path.write_text(json.dumps({"request_id": "req-0000-0009", "files": {}}))
+        _, body = self.request("GET", "/api/v1/jobs")
+        self.assertEqual(body["jobs"][0]["status"], "waiting")
+        path.unlink()
+        _, body = self.request("GET", "/api/v1/jobs")
+        self.assertEqual(body["jobs"][0]["status"], "cancelled")
+
+    def test_running_without_heartbeat_falls_back_to_started_at(self):
+        self.write_status("req-old0-00001", state="running", started_at="2020-01-01T00:00:00Z")
+        _, body = self.request("GET", "/api/v1/jobs/req-old0-00001")
+        self.assertEqual(body["status"], "interrupted")
+
+    def test_validator_parity_for_integral_floats_and_trailing_newline(self):
+        report = v1_report()
+        report["cpu"]["count"] = 32.0
+        self.assertTrue(discovery_schema.validate_stdlib(report))
+        if discovery_schema.jsonschema_available():
+            self.assertTrue(discovery_schema.validate_jsonschema(report))
+        report = v1_report(primary_id="abc1234\n")
+        self.assertTrue(discovery_schema.validate_stdlib(report))
+        if discovery_schema.jsonschema_available():
+            self.assertTrue(discovery_schema.validate_jsonschema(report))
 
 
 if __name__ == "__main__":

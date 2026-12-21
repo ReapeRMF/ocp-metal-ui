@@ -11,12 +11,15 @@ caller controls the transaction and the advisory lock.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from psycopg.types.json import Jsonb
+
+LOG = logging.getLogger("ocp_metal_ui.pipeline")
 
 # --------------------------------------------------------------------------
 # Migrations
@@ -255,25 +258,145 @@ REQUESTS_DIR = "ocp-install-requests"
 LOG_CHUNK_BYTES = 64 * 1024
 MAX_STATUS_BYTES = 64 * 1024
 HEARTBEAT_STALE = timedelta(minutes=5)
-_SECRET_KEY = r"[A-Za-z0-9_.-]*(?:pass|pwd|secret|token|credential|cred|key|auth|vault|private)[A-Za-z0-9_.-]*"
-_REDACTIONS = [
-    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
-     "[REDACTED PRIVATE KEY]"),
+# Defensive redaction (design 4.5). The runner redacts first; this is a second
+# pass. Every pattern below is linear: no leading "[...]*" before the keyword
+# (the \b anchors the start), and quoted values use unrolled loops so an
+# unterminated quote cannot backtrack quadratically. Redaction runs line by
+# line, with a cap on the length of one line segment.
+MAX_REDACT_LINE = 64 * 1024
+_SECRET_WORD = r"(?:pass|pwd|secret|token|credential|cred|key|auth|vault|private)"
+_SECRET_KEY = r"[A-Za-z0-9_.-]*" + _SECRET_WORD + r"[A-Za-z0-9_.-]*"
+_KEYWORD = re.compile(_SECRET_WORD, re.I)
+_PEM_BEGIN = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+_PEM_END = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
+_DQ = r'"(?:[^"\\]|\\.)*"'  # JSON/double-quoted string with escapes
+_SQ = r"'(?:[^'\\]|\\.)*'"
+_LINE_REDACTIONS = [
     (re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]+"), r"\1 [REDACTED]"),
-    (re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@"), r"\1[REDACTED]@"),
-    (re.compile(r'("' + _SECRET_KEY + r'"\s*:\s*")([^"]*)(")', re.I), r"\1[REDACTED]\3"),
-    (re.compile(r"(?i)\b(" + _SECRET_KEY + r")(\s*[=:]\s*)(?!\[REDACTED\])(\"[^\"]*\"|'[^']*'|\S+)"),
+    # basic auth in URLs; the password may itself contain "@", so stop at the
+    # last "@" before the path, query, or whitespace.
+    (re.compile(r'("' + _SECRET_KEY + r'"\s*:\s*)' + _DQ, re.I), r'\1"[REDACTED]"'),
+    # "--password value" / "--token value" (space separated flag)
+    (re.compile(r"(?i)(--?" + _SECRET_KEY + r")(\s+)(?!\[REDACTED\])(?!--?)(\S+)"),
+     r"\1\2[REDACTED]"),
+    (re.compile(
+        r"(?i)\b(" + _SECRET_KEY + r")(\s*[=:]\s*)(?!\[REDACTED\])(" + _DQ + r"|" + _SQ + r"|\S+)"
+     ),
      r"\1\2[REDACTED]"),
 ]
+_BLOCK_SCALAR = re.compile(
+    r"(?i)^\s*(?:-\s+)?[\"']?" + _SECRET_KEY + r"[\"']?\s*:\s*[|>][+-]?\d*\s*(?:#.*)?$"
+)
+
+
+def _redact_url_credentials(line):
+    """Mask user:password@ in URLs with a linear scan.
+
+    The password may itself contain "@", so the credentials end at the last
+    "@" before the next "/", whitespace, "?" or "#".
+    """
+    out = []
+    pos = 0
+    while True:
+        marker = line.find("://", pos)
+        if marker < 0:
+            out.append(line[pos:])
+            return "".join(out)
+        start = marker + 3
+        end = start
+        while end < len(line) and line[end] not in "/\t\r\n ?#":
+            end += 1
+        authority = line[start:end]
+        at = authority.rfind("@")
+        out.append(line[pos:start])
+        if at > 0 and ":" in authority[:at]:
+            out.append("[REDACTED]" + authority[at:])
+        else:
+            out.append(authority)
+        pos = end
+
+
+def _redact_segment(line):
+    if not (_KEYWORD.search(line) or "://" in line or "earer" in line.lower()):
+        return line
+    if "://" in line:
+        line = _redact_url_credentials(line)
+    for pattern, replacement in _LINE_REDACTIONS:
+        line = pattern.sub(replacement, line)
+    return line
+
+
+def _indent(line):
+    return len(line) - len(line.lstrip(" \t"))
+
+
+def redact_lines(text, state=None):
+    """Redact text line by line. Returns (redacted_text, state).
+
+    state carries multi-line context between calls (chunks or syncs):
+    {"pem": bool, "block_indent": int|None}. Inside an open PEM private key
+    block every line is dropped until the END line. Lines indented under a
+    YAML block scalar whose key looks secret are dropped too.
+    """
+    state = dict(state or {})
+    pem = bool(state.get("pem"))
+    block_indent = state.get("block_indent")
+    out = []
+    for raw_line in text.splitlines(keepends=True):
+        ending = ""
+        line = raw_line
+        if line.endswith("\n"):
+            ending = "\n"
+            line = line[:-1]
+            if line.endswith("\r"):
+                line = line[:-1]
+                ending = "\r\n"
+        if pem:
+            if _PEM_END.search(line):
+                pem = False
+            continue
+        begin = _PEM_BEGIN.search(line)
+        if begin:
+            out.append(line[: begin.start()] + "[REDACTED PRIVATE KEY]" + ending)
+            if not _PEM_END.search(line, begin.end()):
+                pem = True
+            continue
+        if block_indent is not None:
+            if not line.strip():
+                out.append(ending)
+                continue
+            if _indent(line) > block_indent:
+                continue
+            block_indent = None
+        pieces = []
+        for start in range(0, max(len(line), 1), MAX_REDACT_LINE):
+            pieces.append(_redact_segment(line[start : start + MAX_REDACT_LINE]))
+        redacted = "".join(pieces)
+        if _BLOCK_SCALAR.match(line):
+            block_indent = _indent(line)
+        out.append(redacted + ending)
+    return "".join(out), {"pem": pem, "block_indent": block_indent}
 
 
 def redact(text):
-    """Defensive redaction of log text (design 4.5). The runner redacts first."""
+    """Defensive redaction of a standalone string (design 4.5)."""
     if not text:
         return text
-    for pattern, replacement in _REDACTIONS:
-        text = pattern.sub(replacement, text)
-    return text
+    return redact_lines(text)[0]
+
+
+def strip_nul(value):
+    """Remove NUL characters from every string in a JSON-like value."""
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+    if isinstance(value, list):
+        return [strip_nul(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            (k.replace("\x00", "") if isinstance(k, str) else k): strip_nul(v)
+            for k, v in value.items()
+        }
+    return value
 
 
 def job_retention():
@@ -349,7 +472,9 @@ def record_job_status(connection, status, now=None):
         return None
     heartbeat = _parse_time(status.get("heartbeat_at"))
     now = now or datetime.now(timezone.utc)
-    if state == "running" and heartbeat and now - heartbeat > HEARTBEAT_STALE:
+    # Today's runner writes no heartbeat_at yet, so fall back to started_at.
+    last_alive = heartbeat or _parse_time(status.get("started_at"))
+    if state == "running" and last_alive and now - last_alive > HEARTBEAT_STALE:
         state = "interrupted"
     exit_code = status.get("exit_code")
     if not isinstance(exit_code, int) or isinstance(exit_code, bool):
@@ -420,123 +545,262 @@ def _redacted_log_path(workspace, request_id):
     return Path(workspace) / RUNNER_DIR / "logs" / f"{request_id}.redacted.log"
 
 
-def ingest_redacted_log(connection, workspace, request_id, ingested_bytes):
-    """Append new bytes of logs/<request_id>.redacted.log to job_run_logs.
+# At most this many new log bytes are read and redacted per run per sync, so
+# one huge log cannot stall a request. The next sync continues.
+MAX_LOG_INGEST_BYTES = 4 * 1024 * 1024
+FINISHED_STATUSES = ("succeeded", "failed", "rejected", "cancelled", "interrupted")
 
-    Reads only the redacted file, never the root-only raw log. ingested_bytes
-    is how many file bytes are already stored (tracked in job_runs via the
-    chunk offsets, see _stored_log_bytes). Returns the new ingested byte count.
+
+def _redact_log_bytes(data, state):
+    """Decode and redact new log bytes, holding back an unfinished last line.
+
+    Returns (redacted_text, consumed_bytes, new_state). While a PEM block is
+    open, its body lines are dropped, so a key that crosses a chunk or sync
+    boundary is never stored in clear.
     """
-    if not isinstance(request_id, str) or not REQUEST_ID.fullmatch(request_id):
-        return ingested_bytes
-    path = _redacted_log_path(workspace, request_id)
-    try:
-        if path.is_symlink() or not path.is_file():
-            return ingested_bytes
-        data = path.read_bytes()
-    except OSError:
-        return ingested_bytes
-    if len(data) < ingested_bytes:
-        # File replaced or truncated: rebuild this run's chunks.
-        connection._connection.execute(
-            "DELETE FROM job_run_logs WHERE request_id = %s", (request_id,)
-        )
-        ingested_bytes = 0
-    if len(data) == ingested_bytes:
-        return ingested_bytes
-    row = connection._connection.execute(
-        "SELECT COALESCE(MAX(seq) + 1, 0) AS next_seq FROM job_run_logs WHERE request_id = %s",
-        (request_id,),
-    ).fetchone()
-    seq = int(row["next_seq"])
-    for offset, piece in split_log_chunks(data[ingested_bytes:], ingested_bytes):
-        connection._connection.execute(
-            """
-            INSERT INTO job_run_logs (request_id, seq, byte_offset, content)
-            VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING
-            """,
-            (request_id, seq, offset, redact(piece.decode("utf-8", errors="replace"))),
-        )
-        seq += 1
-    return len(data)
+    state = dict(state or {})
+    last_newline = data.rfind(b"\n")
+    if last_newline < 0:
+        if len(data) < MAX_REDACT_LINE and not state.get("final"):
+            return "", 0, state
+        complete = data  # one very long line: process it in capped segments
+    else:
+        complete = data[: last_newline + 1]
+    text = complete.decode("utf-8", errors="replace").replace("\x00", "")
+    redacted, new_state = redact_lines(text, state)
+    new_state["final"] = False
+    return redacted, len(complete), new_state
+
+
+def split_text_chunks(text, start_offset, limit=LOG_CHUNK_BYTES):
+    """Split redacted text into chunks of at most limit UTF-8 bytes."""
+    chunks = []
+    offset = start_offset
+    current = []
+    size = 0
+    for line in text.splitlines(keepends=True):
+        encoded = line.encode("utf-8")
+        while len(encoded) > limit:
+            if current:
+                piece = "".join(current)
+                chunks.append((offset, piece))
+                offset += size
+                current, size = [], 0
+            cut = limit
+            while cut > 0 and (encoded[cut] & 0xC0) == 0x80:
+                cut -= 1
+            chunks.append((offset, encoded[:cut].decode("utf-8")))
+            offset += cut
+            encoded = encoded[cut:]
+        if size + len(encoded) > limit and current:
+            chunks.append((offset, "".join(current)))
+            offset += size
+            current, size = [], 0
+        current.append(encoded.decode("utf-8"))
+        size += len(encoded)
+    if current:
+        chunks.append((offset, "".join(current)))
+    return chunks
 
 
 def _read_json_file(path, limit=MAX_STATUS_BYTES):
     try:
         if path.is_symlink() or not path.is_file() or path.stat().st_size > limit:
             return None
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        return strip_nul(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError, RecursionError):
         return None
 
 
-def sync_job_runs(connection, workspace, now=None):
-    """Copy runner status files, pending requests, and redacted logs into PostgreSQL.
+def prepare_job_sync(workspace):
+    """Read runner status files and pending requests from disk (no DB access).
 
-    Idempotent: unchanged files produce no new rows.
+    Returns a snapshot dict. Malformed files are skipped.
     """
     workspace = Path(workspace)
-    seen = []
+    snapshot = {"statuses": [], "requests": [], "requests_dir_readable": True, "pending_ids": set()}
     status_dir = workspace / RUNNER_DIR / "status"
     if status_dir.is_dir() and not status_dir.is_symlink():
-        for path in sorted(status_dir.glob("*.json")):
+        try:
+            paths = sorted(status_dir.glob("*.json"))
+        except OSError:
+            paths = []
+        for path in paths:
             status = _read_json_file(path)
             if isinstance(status, dict) and status.get("request_id") == path.stem:
-                request_id = record_job_status(connection, status, now)
-                if request_id:
-                    seen.append(request_id)
+                snapshot["statuses"].append(status)
+            elif path.is_file():
+                LOG.warning("Skipping malformed runner status file %s", path.name)
     requests_dir = workspace / REQUESTS_DIR
-    if requests_dir.is_dir() and not requests_dir.is_symlink():
-        for path in sorted(requests_dir.glob("*.json")):
-            request = _read_json_file(path, 16 * 1024)
-            if not isinstance(request, dict) or request.get("request_id") != path.stem:
+    if requests_dir.is_dir():
+        if requests_dir.is_symlink():
+            snapshot["requests_dir_readable"] = False
+        else:
+            try:
+                paths = sorted(requests_dir.glob("*.json"))
+            except OSError:
+                paths = []
+                snapshot["requests_dir_readable"] = False
+            for path in paths:
+                snapshot["pending_ids"].add(path.stem)
+                request = _read_json_file(path, 16 * 1024)
+                if isinstance(request, dict) and request.get("request_id") == path.stem:
+                    snapshot["requests"].append(request)
+    return snapshot
+
+
+def prepare_log_updates(workspace, progress, statuses):
+    """Read and redact new redacted-log bytes (no DB access).
+
+    progress maps request_id -> {"bytes": int, "offset": int, "state": {...}}.
+    """
+    workspace = Path(workspace)
+    updates = {}
+    for request_id, status in statuses.items():
+        if not isinstance(request_id, str) or not REQUEST_ID.fullmatch(request_id):
+            continue
+        entry = progress.get(request_id) or {}
+        start = int(entry.get("bytes", 0) or 0)
+        path = _redacted_log_path(workspace, request_id)
+        try:
+            if path.is_symlink() or not path.is_file():
                 continue
-            exists = connection._connection.execute(
-                "SELECT status FROM job_runs WHERE request_id = %s", (path.stem,)
-            ).fetchone()
-            if exists:
+            size = path.stat().st_size
+            reset = size < start
+            if reset:
+                start = 0
+            if size == start and not (status in FINISHED_STATUSES and (entry.get("state") or {}).get("pending_tail")):
                 continue
-            record_job_status(connection, {**request, "state": "waiting"}, now)
-    known = [
-        row["request_id"]
-        for row in connection._connection.execute("SELECT request_id FROM job_runs")
-    ]
-    for request_id in known:
-        stored = _stored_log_bytes(connection, request_id)
-        _set_stored_log_bytes(
-            connection, request_id, ingest_redacted_log(connection, workspace, request_id, stored)
-        )
-    prune_job_runs(connection)
-    return len(seen)
+            with open(path, "rb") as handle:
+                handle.seek(start)
+                data = handle.read(MAX_LOG_INGEST_BYTES)
+        except OSError as error:
+            LOG.warning("Skipping unreadable redacted log for %s: %s", request_id, error.__class__.__name__)
+            continue
+        state = {} if reset else dict(entry.get("state") or {})
+        final = status in FINISHED_STATUSES and start + len(data) >= size
+        text = data
+        if final and data and not data.endswith(b"\n"):
+            text = data + b"\n"
+        redacted, consumed, new_state = _redact_log_bytes(text, state)
+        if final and consumed == len(text) and text is not data:
+            consumed = len(data)
+        if consumed == 0 and not reset:
+            continue
+        updates[request_id] = {
+            "reset": reset,
+            "chunks_text": redacted,
+            "bytes": start + consumed,
+            "offset": 0 if reset else int(entry.get("offset", 0) or 0),
+            "state": new_state,
+        }
+    return updates
 
 
-# How many bytes of each redacted log are stored, keyed by request_id. Kept in
-# app_settings so a restart does not re-ingest, and so redaction (which can
-# change text length) never shifts offsets.
-_LOG_PROGRESS_KEY = "job_run_log_progress"
-
-
-def _stored_log_bytes(connection, request_id):
+def load_log_progress(connection):
     row = connection._connection.execute(
         "SELECT value_json FROM app_settings WHERE key = %s", (_LOG_PROGRESS_KEY,)
     ).fetchone()
     progress = json.loads(row["value_json"]) if row else {}
-    value = progress.get(request_id, 0)
-    return int(value) if isinstance(value, int) else 0
+    result = {}
+    for key, value in progress.items():
+        if isinstance(value, int):
+            result[key] = {"bytes": value, "offset": 0, "state": {}}
+        elif isinstance(value, dict):
+            result[key] = value
+    return result
 
 
-def _set_stored_log_bytes(connection, request_id, value):
-    row = connection._connection.execute(
-        "SELECT value_json FROM app_settings WHERE key = %s", (_LOG_PROGRESS_KEY,)
-    ).fetchone()
-    progress = json.loads(row["value_json"]) if row else {}
-    if progress.get(request_id) == value:
-        return
-    progress[request_id] = value
-    alive = {
-        r["request_id"]
-        for r in connection._connection.execute("SELECT request_id FROM job_runs")
+def job_statuses(connection):
+    return {
+        row["request_id"]: row["status"]
+        for row in connection._connection.execute("SELECT request_id, status FROM job_runs")
     }
+
+
+def apply_job_sync(connection, snapshot, updates, now=None):
+    """Write a prepared snapshot and redacted log updates into PostgreSQL."""
+    for status in snapshot["statuses"]:
+        try:
+            with connection._connection.transaction():
+                record_job_status(connection, status, now)
+        except Exception as error:  # one bad file must not break the jobs API
+            LOG.warning(
+                "Skipping runner status for %s: %s",
+                status.get("request_id"), error.__class__.__name__,
+            )
+    status_ids = {s.get("request_id") for s in snapshot["statuses"]}
+    for request in snapshot["requests"]:
+        if request.get("request_id") in status_ids:
+            continue
+        try:
+            with connection._connection.transaction():
+                exists = connection._connection.execute(
+                    "SELECT status FROM job_runs WHERE request_id = %s", (request["request_id"],)
+                ).fetchone()
+                if not exists:
+                    record_job_status(connection, {**request, "state": "waiting"}, now)
+                elif exists["status"] == "cancelled":
+                    # The request file is back (re-queued with the same id).
+                    record_job_status(connection, {**request, "state": "waiting"}, now)
+        except Exception as error:
+            LOG.warning(
+                "Skipping pending request %s: %s",
+                request.get("request_id"), error.__class__.__name__,
+            )
+    if snapshot["requests_dir_readable"]:
+        # A waiting request whose file is gone, with no runner status, was
+        # withdrawn (design 4.4: DELETE of a queued request).
+        waiting = [
+            row["request_id"]
+            for row in connection._connection.execute(
+                "SELECT request_id FROM job_runs WHERE status = 'waiting'"
+            )
+        ]
+        for request_id in waiting:
+            if request_id in snapshot["pending_ids"] or request_id in status_ids:
+                continue
+            connection._connection.execute(
+                "UPDATE job_runs SET status = 'cancelled', updated_at = now() WHERE request_id = %s",
+                (request_id,),
+            )
+    for request_id, update in updates.items():
+        try:
+            with connection._connection.transaction():
+                _store_log_update(connection, request_id, update)
+        except Exception as error:
+            LOG.warning("Skipping log update for %s: %s", request_id, error.__class__.__name__)
+    prune_job_runs(connection)
+
+
+def _store_log_update(connection, request_id, update):
+    if not connection._connection.execute(
+        "SELECT 1 FROM job_runs WHERE request_id = %s", (request_id,)
+    ).fetchone():
+        return
+    if update["reset"]:
+        connection._connection.execute(
+            "DELETE FROM job_run_logs WHERE request_id = %s", (request_id,)
+        )
+    row = connection._connection.execute(
+        "SELECT COALESCE(MAX(seq) + 1, 0) AS next_seq FROM job_run_logs WHERE request_id = %s",
+        (request_id,),
+    ).fetchone()
+    seq = int(row["next_seq"])
+    offset = update["offset"]
+    for _, piece in split_text_chunks(update["chunks_text"], offset):
+        connection._connection.execute(
+            """
+            INSERT INTO job_run_logs (request_id, seq, byte_offset, content)
+            VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING
+            """,
+            (request_id, seq, offset, piece),
+        )
+        offset += len(piece.encode("utf-8"))
+        seq += 1
+    progress = load_log_progress(connection)
+    progress[request_id] = {"bytes": update["bytes"], "offset": offset, "state": update["state"]}
+    alive = set(job_statuses(connection))
     progress = {k: v for k, v in progress.items() if k in alive}
     connection._connection.execute(
         """
@@ -545,6 +809,29 @@ def _set_stored_log_bytes(connection, request_id, value):
         """,
         (_LOG_PROGRESS_KEY, json.dumps(progress, sort_keys=True)),
     )
+
+
+def sync_job_runs(connection, workspace, now=None):
+    """Copy runner files into PostgreSQL. Reads disk while the caller's lock is held.
+
+    server.py uses the split prepare/apply functions so disk reads and
+    redaction happen outside the global advisory lock. This wrapper stays for
+    callers that already hold a connection.
+    """
+    snapshot = prepare_job_sync(workspace)
+    snapshot["workspace"] = str(workspace)
+    progress = load_log_progress(connection)
+    statuses = job_statuses(connection)
+    for status in snapshot["statuses"]:
+        statuses.setdefault(status.get("request_id"), status.get("state"))
+    updates = prepare_log_updates(workspace, progress, statuses)
+    apply_job_sync(connection, snapshot, updates, now)
+    return len(snapshot["statuses"])
+
+
+# How far each redacted log has been ingested, keyed by request_id:
+# {"bytes": file bytes consumed, "offset": redacted bytes stored, "state": ...}.
+_LOG_PROGRESS_KEY = "job_run_log_progress"
 
 
 def prune_job_runs(connection, keep=None):

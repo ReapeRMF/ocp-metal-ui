@@ -53,6 +53,12 @@ MAX_REQUEST_BYTES = 5 * 1024 * 1024
 INSPECTION_MAX_BYTES = 2 * 1024 * 1024
 # Optional discovery intake token. Unset: intake stays open, as before.
 DISCOVERY_INTAKE_TOKEN_FILE = os.environ.get("DISCOVERY_INTAKE_TOKEN_FILE", "").strip()
+# With an intake token configured, plain HTTP is still accepted from the same
+# host (loopback), because btb's collector posts to http://127.0.0.1 (design
+# 2.5). Set DISCOVERY_INTAKE_ALLOW_LOOPBACK_HTTP=0 to require HTTPS everywhere.
+DISCOVERY_INTAKE_ALLOW_LOOPBACK_HTTP = os.environ.get(
+    "DISCOVERY_INTAKE_ALLOW_LOOPBACK_HTTP", "1"
+).strip().lower() not in {"0", "false", "no", "off"}
 ANSIBLE_OUTPUT_SUBDIR = "ocp-metal-ui"
 ANSIBLE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+$")
 PREFERENCE_FIELDS = {
@@ -1815,6 +1821,29 @@ class IntakeError(ValueError):
         self.node_uuid = node_uuid
 
 
+def _reject_json_constant(name):
+    raise ValueError(f"{name} is not allowed in JSON.")
+
+
+def _contains_nul_or_surrogate(value):
+    if isinstance(value, str):
+        if "\x00" in value:
+            return True
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return True
+        return False
+    if isinstance(value, dict):
+        return any(
+            _contains_nul_or_surrogate(k) or _contains_nul_or_surrogate(v)
+            for k, v in value.items()
+        )
+    if isinstance(value, list):
+        return any(_contains_nul_or_surrogate(item) for item in value)
+    return False
+
+
 def discovery_intake_token():
     """Return the configured intake token, or None when intake is open.
 
@@ -2366,8 +2395,15 @@ class ApiHandler(BaseHTTPRequestHandler):
             if error.errors:
                 body["errors"] = error.errors
             self.send_json(error.status, body)
+        except UnicodeEncodeError:
+            # Lone surrogates such as \ud800 cannot be stored as UTF-8.
+            self.send_json(400, {"error": "Inspection report contains invalid Unicode."})
         except ValueError as error:
             self.send_json(400, {"error": str(error)})
+        except RecursionError:
+            self.send_json(400, {"error": "Inspection report is nested too deeply."})
+        except psycopg.DataError:
+            self.send_json(400, {"error": "Inspection report contains invalid values."})
         except psycopg.Error:
             self.send_json(500, {"error": "Database operation failed."})
 
@@ -2375,7 +2411,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         expected = discovery_intake_token()
         if expected is None:
             return
-        if not isinstance(self.connection, ssl.SSLSocket):
+        if not isinstance(self.connection, ssl.SSLSocket) and not self.loopback_intake_allowed():
             self.discard_body()
             raise IntakeError(
                 426, "Discovery intake requires HTTPS when an intake token is configured."
@@ -2384,6 +2420,14 @@ class ApiHandler(BaseHTTPRequestHandler):
         if not expected or not supplied or not hmac.compare_digest(supplied, expected):
             self.discard_body()
             raise IntakeError(401, "Discovery intake token is missing or wrong.")
+
+    def loopback_intake_allowed(self):
+        if not DISCOVERY_INTAKE_ALLOW_LOOPBACK_HTTP:
+            return False
+        host = self.client_address[0] if self.client_address else ""
+        if host.startswith("::ffff:"):
+            host = host[len("::ffff:"):]
+        return host == "::1" or host.startswith("127.")
 
     def read_inspection_body(self):
         try:
@@ -2395,10 +2439,18 @@ class ApiHandler(BaseHTTPRequestHandler):
             raise IntakeError(413, "Inspection report is too large.")
         if length <= 0:
             raise IntakeError(400, "Inspection report must be a JSON object.")
+        raw = self.rfile.read(length)
         try:
-            return json.loads(self.rfile.read(length))
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            raise IntakeError(400, "Inspection report must be a JSON object.") from None
+            payload = json.loads(raw, parse_constant=_reject_json_constant)
+        except (ValueError, RecursionError):
+            # Covers invalid JSON, invalid UTF-8, NaN/Infinity, and bodies
+            # nested too deeply. The message stays generic.
+            raise IntakeError(400, "Inspection report must be a valid JSON object.") from None
+        if _contains_nul_or_surrogate(payload):
+            raise IntakeError(
+                400, "Inspection report must not contain NUL or invalid Unicode."
+            )
+        return payload
 
     def store_discovery_report(self, shape, payload, report, stored_version, path_uuid=None):
         identity = report["identity"]
@@ -2507,8 +2559,18 @@ class ApiHandler(BaseHTTPRequestHandler):
     def list_job_runs(self, path):
         try:
             workspace = ANSIBLE_WORKING_DIR.resolve()
+            # Read and redact runner files before taking the global DB lock.
+            snapshot = pipeline_store.prepare_job_sync(workspace)
             with connect_database() as connection:
-                pipeline_store.sync_job_runs(connection, workspace)
+                progress = pipeline_store.load_log_progress(connection)
+                statuses = pipeline_store.job_statuses(connection)
+            for status in snapshot["statuses"]:
+                statuses[status.get("request_id")] = (
+                    status.get("state") or status.get("status") or statuses.get(status.get("request_id"))
+                )
+            updates = pipeline_store.prepare_log_updates(workspace, progress, statuses)
+            with connect_database() as connection:
+                pipeline_store.apply_job_sync(connection, snapshot, updates)
                 if path == "/api/v1/jobs":
                     step = (parse_qs(urlparse(self.path).query).get("step") or [None])[0]
                     if step and step not in {"01", "02", "03", "04", "05"}:

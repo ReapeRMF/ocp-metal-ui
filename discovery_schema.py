@@ -162,6 +162,7 @@ def validate_stdlib(report, schema=None):
     schema = schema or load_schema()
     errors = []
     _check(report, schema, schema, "$", errors)
+    errors.extend(e for e in _primary_id_newline(report) if e not in errors)
     return errors
 
 
@@ -189,7 +190,48 @@ def validate_jsonschema(report, schema=None):
     # enabled; apply the stdlib uuid/date-time checks so both agree.
     stdlib = [e for e in validate_stdlib(report, schema) if "UUID" in e or "RFC 3339" in e]
     errors.extend(e for e in stdlib if e not in errors)
+    # jsonschema counts 32.0 as an integer; the stdlib checker (and the
+    # canonical ocp-airgap validator) does not. Apply the stdlib rule.
+    errors.extend(_non_integer_numbers(report))
+    errors.extend(_primary_id_newline(report))
     return errors
+
+
+def _non_integer_numbers(value, schema=None, root=None, path="$"):
+    """Flag integral floats (32.0) wherever the schema says integer."""
+    root = root or schema or load_schema()
+    schema = schema or root
+    errors = []
+    options = schema.get("anyOf") or [schema]
+    for option in options:
+        option = _resolve(option, root)
+        types = option.get("type")
+        types = types if isinstance(types, list) else [types]
+        if (
+            "integer" in types
+            and isinstance(value, float)
+            and value.is_integer()
+        ):
+            errors.append(f"{path}: must be of type integer")
+        if isinstance(value, dict):
+            for key, sub in option.get("properties", {}).items():
+                if key in value:
+                    errors.extend(_non_integer_numbers(value[key], sub, root, f"{path}.{key}"))
+        if isinstance(value, list) and "items" in option:
+            for index, item in enumerate(value):
+                errors.extend(
+                    _non_integer_numbers(item, option["items"], root, f"{path}[{index}]")
+                )
+    return errors
+
+
+def _primary_id_newline(report):
+    # The schema pattern ends in "$", which also matches before a final
+    # newline. Reject that without changing the canonical schema file.
+    primary_id = report.get("primary_id") if isinstance(report, dict) else None
+    if isinstance(primary_id, str) and primary_id.endswith("\n"):
+        return ["$.primary_id: must not end with a newline"]
+    return []
 
 
 def validate_report(report, prefer_jsonschema=True):

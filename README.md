@@ -87,6 +87,43 @@ curl --cacert /etc/ipa/ocp-metal-ui.crt \
 
 The API stores the report. It does not configure IPA or replace an Ironic conductor. Point the existing inspection workflow at this URL.
 
+## Discovery intake and jobs API
+
+`POST /api/v1/inspections` and `POST /api/v1/inspections/{uuid}` accept three body shapes:
+
+1. **Schema 1.0 hardware report**: a JSON object with `"schema_version": "1.0"`, validated against `schemas/hardware-report-1.0.schema.json` (JSON Schema draft 2020-12). Other 1.x versions such as `"1.1"` are accepted as 1.x. Other major versions are rejected.
+2. **Legacy discovery report**: a report from hardware discovery without `schema_version`, such as the `disks_detailed` / `nics_detailed` form with dash-separated MACs, or the in-band form. It is normalized to 1.0 before it is stored.
+3. **Inspection envelope**: the existing `{"uuid", "serial_number", "bmc_address", "inventory"}` body described above. Its `nodes` behavior is unchanged.
+
+Every accepted report upserts `nodes` as before and stores the normalized 1.0 report in `discovered_hosts` (one row per node, keyed by `node_uuid`). The vendored schema is a copy of the canonical schema in ocp-airgap. `schemas/hardware-report-1.0.schema.json.sha256` records its hash, and the tests fail if the two differ. An optional `Idempotency-Key` header may carry the `report_id`.
+
+| Code | Meaning |
+| --- | --- |
+| `202` | Stored. The body has `uuid`, `status`, `node_uuid`, and `created`. |
+| `200` | The same `report_id` is already stored for this node. Nothing changes. |
+| `400` | Not a valid JSON object, `NaN`/`Infinity`, NUL or invalid Unicode, invalid identity, schema errors (listed in `errors`), or a UUID that does not match the URL. |
+| `401` | `DISCOVERY_INTAKE_TOKEN_FILE` is set and the bearer token is missing or wrong. |
+| `413` | The body is larger than 2 MiB. |
+| `426` | `DISCOVERY_INTAKE_TOKEN_FILE` is set and the request is plain HTTP from another host. |
+
+If a report names a node whose stored serial is different and not empty, the report is still accepted and `discovered_hosts.status` becomes `conflict`.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/v1/discovery/hosts` | List discovered hosts, newest first. `?status=` filters by status. |
+| `GET` | `/api/v1/discovery/hosts/{node_uuid}` | One discovered host, including the normalized `payload` and `raw_payload`. |
+| `GET` | `/api/v1/jobs` | List runner job runs (steps 01-05), newest first. `?step=03` filters by step. |
+| `GET` | `/api/v1/jobs/{request_id}` | One job run. |
+| `GET` | `/api/v1/jobs/{request_id}/log?after={seq}` | Redacted log chunks with `seq` greater than `after`. |
+
+The jobs endpoints first copy the runner's status files, pending request files, and `ocp-install-runner/logs/<request_id>.redacted.log` from the Ansible workspace into `job_runs` and `job_run_logs`. The UI never reads the raw root-only log. A malformed status or request file is skipped and logged. A pending request whose file disappears before the runner picks it up is marked `cancelled`. A running job whose `heartbeat_at` (or `started_at` when there is no heartbeat) is older than 5 minutes is shown as `interrupted`.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `DISCOVERY_INTAKE_TOKEN_FILE` | unset | Path to a file holding the discovery intake bearer token. Unset means intake stays open, as before. |
+| `DISCOVERY_INTAKE_ALLOW_LOOPBACK_HTTP` | `1` | When a token is set, still accept plain HTTP from `127.0.0.0/8` or `::1`, so a collector on the same host can post to `http://127.0.0.1`. Set `0` to require HTTPS on loopback too. Other hosts always need HTTPS. |
+| `JOB_RUN_RETENTION` | `30` | Finished job runs kept per step, with their log chunks. |
+
 ## Generated files
 
 **Generate Ansible Files** writes under `<selected-directory>/ocp-metal-ui/`:
@@ -329,8 +366,10 @@ npm run test:backend
 | `POST` | `/api/v1/nodes/link` | Link a placeholder to a reported node |
 | `POST` | `/api/v1/nodes/assignments` | Link or unlink discovered nodes and inventory names |
 | `DELETE` | `/api/v1/nodes/{uuid}` | Delete a node or inventory name |
-| `POST` | `/api/v1/inspections` | Store a report that includes `uuid` and `inventory` |
+| `POST` | `/api/v1/inspections` | Store an inspection envelope, a schema 1.0 report, or a legacy discovery report (see Discovery intake and jobs API) |
 | `POST` | `/api/v1/inspections/{uuid}` | Store a report. UUID is in the path. |
+| `GET` | `/api/v1/discovery/hosts` | List discovered hosts |
+| `GET` | `/api/v1/jobs` | List runner job runs and redacted logs |
 | `PUT` | `/api/v1/nodes/preferences` | Save `{ "preferences": { "<uuid>": { ... } } }` |
 | `PUT` | `/api/v1/configuration` | Save the blueprint, workspace destination, and node preferences |
 | `POST` | `/api/v1/ansible-files` | Write the reviewed inventory and variables into the workspace |
