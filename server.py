@@ -24,7 +24,9 @@ from urllib.parse import parse_qs, unquote, urljoin, urlparse
 import psycopg
 from psycopg.rows import dict_row
 
+import discovery_schema
 import ocp_install
+import pipeline_store
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -47,6 +49,10 @@ OCP_INSTALL_LOCK = threading.Lock()
 OCP_INSTALL_REQUEST_HEADER = "X-Requested-With"
 OCP_INSTALL_REQUEST_HEADER_VALUE = "ocp-metal-ui"
 MAX_REQUEST_BYTES = 5 * 1024 * 1024
+# Discovery/inspection intake cap (design 2.5). Larger bodies get 413.
+INSPECTION_MAX_BYTES = 2 * 1024 * 1024
+# Optional discovery intake token. Unset: intake stays open, as before.
+DISCOVERY_INTAKE_TOKEN_FILE = os.environ.get("DISCOVERY_INTAKE_TOKEN_FILE", "").strip()
 ANSIBLE_OUTPUT_SUBDIR = "ocp-metal-ui"
 ANSIBLE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+$")
 PREFERENCE_FIELDS = {
@@ -1075,6 +1081,7 @@ def initialize_database():
             connection.execute(
                 "ALTER TABLE nodes ADD COLUMN source TEXT NOT NULL DEFAULT 'ipa'"
             )
+        pipeline_store.apply_migrations(connection)
 
 
 def normalized_uuid(value):
@@ -1793,6 +1800,100 @@ def remove_replaced_host_vars(output_root, generated_files):
         existing.unlink()
 
 
+
+def is_inspection_intake(path):
+    if path == "/api/v1/inspections":
+        return True
+    return re.fullmatch(r"/api/v1/inspections/[^/]+", path) is not None
+
+
+class IntakeError(ValueError):
+    def __init__(self, status, message, errors=None, node_uuid=None):
+        super().__init__(message)
+        self.status = status
+        self.errors = errors or []
+        self.node_uuid = node_uuid
+
+
+def discovery_intake_token():
+    """Return the configured intake token, or None when intake is open.
+
+    A configured but unreadable or empty token file fails closed.
+    """
+    if not DISCOVERY_INTAKE_TOKEN_FILE:
+        return None
+    try:
+        return Path(DISCOVERY_INTAKE_TOKEN_FILE).read_bytes().strip()
+    except OSError:
+        return b""
+
+
+def bearer_token(header_value):
+    if not isinstance(header_value, str):
+        return b""
+    scheme, _, value = header_value.strip().partition(" ")
+    if scheme.lower() != "bearer":
+        return b""
+    return value.strip().encode("utf-8")
+
+
+def prepare_discovery_report(payload, path_uuid=None, idempotency_key=None):
+    """Detect the intake shape and return a normalized schema 1.0 report.
+
+    Returns (shape, report, stored_schema_version).
+    """
+    if not isinstance(payload, dict):
+        raise IntakeError(400, "Inspection report must be a JSON object.")
+    shape = discovery_schema.detect_shape(payload)
+    if shape == "v1":
+        version = payload.get("schema_version")
+        major = discovery_schema.schema_major(version)
+        if major != 1:
+            raise IntakeError(
+                400,
+                "Unsupported schema_version.",
+                ["$.schema_version: unsupported version " + json.dumps(version)],
+            )
+        try:
+            report = discovery_schema.normalize_v1(payload)
+        except ValueError as error:
+            raise IntakeError(400, str(error)) from None
+        # 1.x minor versions are accepted as 1.0 (design 2.4); the schema's
+        # const check applies to the stored copy with schema_version "1.0".
+        checked = payload if version == "1.0" else {**payload, "schema_version": "1.0"}
+        errors = discovery_schema.validate_report(checked)
+        if errors:
+            raise IntakeError(400, "Hardware report failed schema validation.", errors)
+        if path_uuid:
+            try:
+                url_uuid = normalized_uuid(path_uuid)
+            except ValueError:
+                raise IntakeError(400, "A valid node UUID is required.") from None
+            if url_uuid != report["identity"]["node_uuid"]:
+                raise IntakeError(400, "The report UUID does not match the URL UUID.")
+        stored_version = version
+    else:
+        if shape == "envelope":
+            # Keep today's envelope checks and error messages exactly.
+            parse_inspection(payload, path_uuid)
+        try:
+            report = discovery_schema.normalize_legacy(payload, shape, path_uuid)
+        except ValueError as error:
+            raise IntakeError(400, str(error)) from None
+        errors = discovery_schema.validate_report(report)
+        if errors:
+            raise IntakeError(400, "Hardware report could not be normalized.", errors)
+        stored_version = "legacy"
+    if idempotency_key:
+        key = discovery_schema.real_uuid(idempotency_key)
+        if key is None:
+            raise IntakeError(400, "Idempotency-Key must be a UUID.")
+        if report.get("report_id") and report["report_id"] != key:
+            raise IntakeError(400, "Idempotency-Key does not match report_id.")
+        report["report_id"] = key
+    return shape, report, stored_version
+
+
 class ApiHandler(BaseHTTPRequestHandler):
     server_version = "OcpMetalUI/1.0"
 
@@ -1927,6 +2028,12 @@ class ApiHandler(BaseHTTPRequestHandler):
                 ],
             )
             return
+        if path == "/api/v1/discovery/hosts" or path.startswith("/api/v1/discovery/hosts/"):
+            self.list_discovered_hosts(path)
+            return
+        if path == "/api/v1/jobs" or path.startswith("/api/v1/jobs/"):
+            self.list_job_runs(path)
+            return
         self.serve_static(path)
 
     def do_POST(self):
@@ -1953,14 +2060,12 @@ class ApiHandler(BaseHTTPRequestHandler):
                 {"error": "Pull secrets and SSH keys are accepted only over HTTPS."},
             )
             return
+        if is_inspection_intake(path):
+            self.accept_discovery_report(path)
+            return
         try:
             payload = self.read_json()
-            if path == "/api/v1/inspections":
-                self.store_inspection(payload)
-            elif re.fullmatch(r"/api/v1/inspections/[^/]+", path):
-                path_uuid = unquote(path.rsplit("/", 1)[1])
-                self.store_inspection(payload, path_uuid)
-            elif path == "/api/v1/ansible-files":
+            if path == "/api/v1/ansible-files":
                 self.commit_ansible_files(payload)
             elif path == "/api/v1/nodes":
                 self.create_named_node(payload)
@@ -2274,6 +2379,202 @@ class ApiHandler(BaseHTTPRequestHandler):
                 ),
             )
         self.send_json(202, {"uuid": node_uuid, "status": "stored"})
+
+    def accept_discovery_report(self, path):
+        try:
+            self.check_discovery_intake_auth()
+            payload = self.read_inspection_body()
+            path_uuid = None
+            if path != "/api/v1/inspections":
+                path_uuid = unquote(path.rsplit("/", 1)[1])
+            shape, report, stored_version = prepare_discovery_report(
+                payload, path_uuid, self.headers.get("Idempotency-Key")
+            )
+            self.store_discovery_report(shape, payload, report, stored_version, path_uuid)
+        except IntakeError as error:
+            body = {"error": str(error)}
+            if error.errors:
+                body["errors"] = error.errors
+            self.send_json(error.status, body)
+        except ValueError as error:
+            self.send_json(400, {"error": str(error)})
+        except psycopg.Error:
+            self.send_json(500, {"error": "Database operation failed."})
+
+    def check_discovery_intake_auth(self):
+        expected = discovery_intake_token()
+        if expected is None:
+            return
+        if not isinstance(self.connection, ssl.SSLSocket):
+            self.discard_body()
+            raise IntakeError(
+                426, "Discovery intake requires HTTPS when an intake token is configured."
+            )
+        supplied = bearer_token(self.headers.get("Authorization", ""))
+        if not expected or not supplied or not hmac.compare_digest(supplied, expected):
+            self.discard_body()
+            raise IntakeError(401, "Discovery intake token is missing or wrong.")
+
+    def read_inspection_body(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            raise IntakeError(400, "Invalid Content-Length.") from None
+        if length > INSPECTION_MAX_BYTES:
+            self.close_connection = True
+            raise IntakeError(413, "Inspection report is too large.")
+        if length <= 0:
+            raise IntakeError(400, "Inspection report must be a JSON object.")
+        try:
+            return json.loads(self.rfile.read(length))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise IntakeError(400, "Inspection report must be a JSON object.") from None
+
+    def store_discovery_report(self, shape, payload, report, stored_version, path_uuid=None):
+        identity = report["identity"]
+        node_uuid = identity["node_uuid"]
+        if shape == "envelope":
+            parsed_uuid, bmc_address, serial_number, inventory = parse_inspection(
+                payload, path_uuid
+            )
+            node_uuid = parsed_uuid
+            report["identity"]["node_uuid"] = node_uuid
+        else:
+            bmc_address = (report.get("bmc") or {}).get("address") or ""
+            serial_number = identity.get("serial") or ""
+            inventory = discovery_schema.ui_inventory_from_report(report)
+        now = utc_now()
+        with connect_database() as connection:
+            previous = connection.execute(
+                "SELECT serial_number FROM nodes WHERE uuid = ?", (node_uuid,)
+            ).fetchone()
+            created_node = previous is None
+            conflict = bool(
+                previous
+                and serial_number
+                and previous["serial_number"]
+                and previous["serial_number"].strip().casefold()
+                != serial_number.strip().casefold()
+            )
+            existing_report = connection._connection.execute(
+                "SELECT report_id FROM discovered_hosts WHERE node_uuid = %s",
+                (node_uuid,),
+            ).fetchone()
+            if (
+                existing_report
+                and report.get("report_id")
+                and existing_report["report_id"] == report["report_id"]
+            ):
+                self.send_json(
+                    200,
+                    {
+                        "status": "duplicate",
+                        "uuid": node_uuid,
+                        "node_uuid": node_uuid,
+                        "created": False,
+                    },
+                )
+                return
+            connection.execute(
+                """
+                INSERT INTO nodes
+                    (uuid, bmc_address, serial_number, inventory_json, source, first_seen, updated_at)
+                VALUES (?, ?, ?, ?, 'ipa', ?, ?)
+                ON CONFLICT(uuid) DO UPDATE SET
+                    bmc_address = excluded.bmc_address,
+                    serial_number = CASE
+                        WHEN excluded.serial_number = '' THEN nodes.serial_number
+                        ELSE excluded.serial_number
+                    END,
+                    inventory_json = excluded.inventory_json,
+                    source = 'ipa',
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    node_uuid,
+                    bmc_address,
+                    serial_number,
+                    json.dumps(inventory, ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+            pipeline_store.upsert_discovered_host(
+                connection, report, payload, stored_version, conflict=conflict
+            )
+        body = {
+            "uuid": node_uuid,
+            "status": "stored",
+            "node_uuid": node_uuid,
+            "created": created_node,
+        }
+        if conflict:
+            body["conflict"] = True
+        self.send_json(202, body)
+
+    def list_discovered_hosts(self, path):
+        try:
+            with connect_database() as connection:
+                if path == "/api/v1/discovery/hosts":
+                    status = (parse_qs(urlparse(self.path).query).get("status") or [None])[0]
+                    if status and status not in pipeline_store.DISCOVERED_HOST_STATUSES:
+                        raise ValueError("Unknown discovered host status.")
+                    self.send_json(
+                        200, {"hosts": pipeline_store.list_discovered_hosts(connection, status)}
+                    )
+                    return
+                node_uuid = normalized_uuid(unquote(path.rsplit("/", 1)[1]))
+                host = pipeline_store.get_discovered_host(connection, node_uuid)
+            if host is None:
+                self.send_json(404, {"error": "Discovered host not found."})
+                return
+            self.send_json(200, host)
+        except ValueError as error:
+            self.send_json(400, {"error": str(error)})
+        except psycopg.Error:
+            self.send_json(500, {"error": "Database operation failed."})
+
+    def list_job_runs(self, path):
+        try:
+            workspace = ANSIBLE_WORKING_DIR.resolve()
+            with connect_database() as connection:
+                pipeline_store.sync_job_runs(connection, workspace)
+                if path == "/api/v1/jobs":
+                    step = (parse_qs(urlparse(self.path).query).get("step") or [None])[0]
+                    if step and step not in {"01", "02", "03", "04", "05"}:
+                        raise ValueError("step must be one of 01-05.")
+                    self.send_json(200, {"jobs": pipeline_store.list_job_runs(connection, step)})
+                    return
+                match = re.fullmatch(r"/api/v1/jobs/([^/]+)(/log)?", path)
+                if not match:
+                    self.send_json(404, {"error": "Not found."})
+                    return
+                request_id = unquote(match.group(1))
+                if not pipeline_store.REQUEST_ID.fullmatch(request_id):
+                    raise ValueError("Invalid request id.")
+                job = pipeline_store.get_job_run(connection, request_id)
+                if job is None:
+                    self.send_json(404, {"error": "Job run not found."})
+                    return
+                if match.group(2):
+                    raw_after = (parse_qs(urlparse(self.path).query).get("after") or ["-1"])[0]
+                    try:
+                        after = int(raw_after)
+                    except ValueError:
+                        raise ValueError("after must be an integer.") from None
+                    self.send_json(
+                        200,
+                        {
+                            "request_id": request_id,
+                            "chunks": pipeline_store.get_job_log(connection, request_id, after),
+                        },
+                    )
+                    return
+                self.send_json(200, job)
+        except ValueError as error:
+            self.send_json(400, {"error": str(error)})
+        except psycopg.Error:
+            self.send_json(500, {"error": "Database operation failed."})
 
     def create_named_node(self, payload):
         if not isinstance(payload, dict):
