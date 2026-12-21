@@ -29,6 +29,75 @@ import {
 import { CheckCircleIcon, InfrastructureIcon, NetworkIcon, ClusterIcon, AddCircleOIcon, TrashIcon, AutomationIcon, KeyIcon, RedhatIcon } from '@patternfly/react-icons';
 import { highlightYamlTokens } from './highlightYaml.js';
 
+const API_TOKEN_STORAGE_KEY = 'ocpMetalUiApiToken';
+let apiTokenValue = '';
+
+function readStoredApiToken() {
+  try {
+    return sessionStorage.getItem(API_TOKEN_STORAGE_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+function storeApiToken(value) {
+  const token = value.trim();
+  apiTokenValue = token;
+  try {
+    if (token) sessionStorage.setItem(API_TOKEN_STORAGE_KEY, token);
+    else sessionStorage.removeItem(API_TOKEN_STORAGE_KEY);
+  } catch {
+    /* The token still applies to requests in this page load. */
+  }
+  window.dispatchEvent(new Event('ocp-api-token'));
+}
+
+apiTokenValue = readStoredApiToken();
+
+function apiFetch(url, options = {}) {
+  const headers = new Headers(options.headers || {});
+  if (apiTokenValue && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${apiTokenValue}`);
+  }
+  return fetch(url, { ...options, headers });
+}
+
+function ApiTokenField() {
+  const [token, setToken] = useState(apiTokenValue);
+  const [saved, setSaved] = useState(Boolean(apiTokenValue));
+  return (
+    <FormGroup label="API token" fieldId="api-token">
+      <TextInput
+        id="api-token"
+        type="password"
+        autoComplete="off"
+        value={token}
+        onChange={(_event, value) => {
+          setToken(value);
+          setSaved(false);
+        }}
+      />
+      <Button
+        variant="secondary"
+        className="pf-v6-u-mt-sm"
+        onClick={() => {
+          storeApiToken(token);
+          setSaved(true);
+        }}
+      >
+        Use token
+      </Button>
+      <HelperText>
+        <HelperTextItem>
+          {saved
+            ? 'Token kept for this browser tab. It is not sent to the database.'
+            : 'Paste the token from the deploy host, then choose Use token.'}
+        </HelperTextItem>
+      </HelperText>
+    </FormGroup>
+  );
+}
+
 // Core stylesheets required for official compilation layout rules
 import '@patternfly/react-core/dist/styles/base.css';
 import '@patternfly/react-styles/css/components/Wizard/wizard.css';
@@ -285,17 +354,17 @@ export default function App() {
 
   const commitConfiguration = async () => {
     setInventoryError('');
-    setInventoryStatus('Saving configuration to SQLite...');
+    setInventoryStatus('Saving configuration to PostgreSQL...');
     setIsSavingConfiguration(true);
     try {
-      const response = await fetch('/api/v1/configuration', {
+      const response = await apiFetch('/api/v1/configuration', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ preferences: nodeConfigs, blueprint, outputDirectory })
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || `Configuration could not be saved (HTTP ${response.status}).`);
-      setInventoryStatus(`Configuration saved to SQLite for ${result.savedNodes} node${result.savedNodes === 1 ? '' : 's'}.`);
+      setInventoryStatus(`Configuration saved to PostgreSQL for ${result.savedNodes} node${result.savedNodes === 1 ? '' : 's'}.`);
     } catch (error) {
       setInventoryError(error.message);
       setInventoryStatus('Configuration save failed');
@@ -305,7 +374,7 @@ export default function App() {
   };
 
   const loadInventory = useCallback(async () => {
-    const response = await fetch('/api/v1/nodes');
+    const response = await apiFetch('/api/v1/nodes');
     if (!response.ok) throw new Error(`Inventory API returned HTTP ${response.status}.`);
     const loadedNodes = (await response.json()).map(normalizeNode);
     setNodes(loadedNodes);
@@ -341,7 +410,7 @@ export default function App() {
   const refreshInventory = async () => {
     setIsRefreshingInventory(true);
     setInventoryError('');
-    setInventoryStatus('Refreshing inventory from SQLite...');
+    setInventoryStatus('Refreshing inventory from PostgreSQL...');
     try {
       const loadedNodes = await loadInventory();
       const discoveredCount = loadedNodes.filter((node) => !node.is_placeholder).length;
@@ -360,7 +429,7 @@ export default function App() {
     let cancelled = false;
     const initialize = async () => {
       try {
-        const configResponse = await fetch('/api/v1/config');
+        const configResponse = await apiFetch('/api/v1/config');
         if (!configResponse.ok) throw new Error(`Configuration API returned HTTP ${configResponse.status}.`);
         const config = await configResponse.json();
         if (cancelled) return;
@@ -379,7 +448,7 @@ export default function App() {
           setInventoryError('');
           setInventoryStatus(
             loadedNodes.length
-              ? `${loadedNodes.length} node${loadedNodes.length === 1 ? '' : 's'} loaded from SQLite`
+              ? `${loadedNodes.length} node${loadedNodes.length === 1 ? '' : 's'} loaded from PostgreSQL`
               : 'Inventory is empty; add named nodes or wait for IPA reports'
           );
         }
@@ -397,7 +466,7 @@ export default function App() {
           setInventoryError('');
           setInventoryStatus(
             loadedNodes.length
-              ? `${loadedNodes.length} node${loadedNodes.length === 1 ? '' : 's'} loaded from SQLite`
+              ? `${loadedNodes.length} node${loadedNodes.length === 1 ? '' : 's'} loaded from PostgreSQL`
               : 'Inventory is empty; add named nodes or wait for IPA reports'
           );
         }
@@ -410,9 +479,14 @@ export default function App() {
     };
     initialize();
     const refreshTimer = window.setInterval(refresh, 15000);
+    const onToken = () => {
+      initialize();
+    };
+    window.addEventListener('ocp-api-token', onToken);
     return () => {
       cancelled = true;
       window.clearInterval(refreshTimer);
+      window.removeEventListener('ocp-api-token', onToken);
     };
   }, [loadInventory]);
 
@@ -443,7 +517,7 @@ export default function App() {
   };
 
   const saveRedfishEndpoints = async () => {
-    const response = await fetch('/api/v1/redfish/endpoints', {
+    const response = await apiFetch('/api/v1/redfish/endpoints', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ endpoints: redfishEndpoints })
@@ -455,7 +529,7 @@ export default function App() {
 
   const retrieveRedfishInventory = async (endpointId, username, password, allowUntrustedTls) => {
     await saveRedfishEndpoints();
-    const response = await fetch('/api/v1/redfish/retrieve', {
+    const response = await apiFetch('/api/v1/redfish/retrieve', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ endpointId, username, password, allowUntrustedTls })
@@ -469,7 +543,7 @@ export default function App() {
   const addNamedNode = async () => {
     setInventoryError('');
     try {
-      const response = await fetch('/api/v1/nodes', {
+      const response = await apiFetch('/api/v1/nodes', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ansibleHost: newNodeName })
@@ -526,7 +600,7 @@ export default function App() {
     setInventoryError('');
     setInventoryStatus('Updating inventory assignments...');
     try {
-      const response = await fetch('/api/v1/nodes/assignments', {
+      const response = await apiFetch('/api/v1/nodes/assignments', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ assignments })
@@ -547,7 +621,7 @@ export default function App() {
     if (!globalThis.confirm(`Delete ${node.is_placeholder ? 'inventory item' : 'discovered node'} "${nodeName}"?`)) return;
     setInventoryError('');
     try {
-      const response = await fetch(`/api/v1/nodes/${encodeURIComponent(node.uuid)}`, { method: 'DELETE' });
+      const response = await apiFetch(`/api/v1/nodes/${encodeURIComponent(node.uuid)}`, { method: 'DELETE' });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || `Could not delete node (HTTP ${response.status}).`);
       await loadInventory();
@@ -580,7 +654,7 @@ export default function App() {
     setYamlView('');
     setInventoryStatus('Committing reviewed inventory and preferences...');
     try {
-      const saveResponse = await fetch('/api/v1/ansible-files', {
+      const saveResponse = await apiFetch('/api/v1/ansible-files', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ preferences: nodeConfigs, blueprint, outputDirectory })
@@ -799,6 +873,9 @@ function WorkflowSidebar({ activeStage, onNavigate }) {
           );
         })}
       </nav>
+      <div className="pf-v6-u-mt-md">
+        <ApiTokenField />
+      </div>
     </aside>
   );
 }
@@ -832,6 +909,7 @@ function StrategyLandingScreen({ onStart, onOpenBmc }) {
             <p className="splash-note">
               Built for disconnected environments. Your hardware data aligned with automation.
             </p>
+            <ApiTokenField />
           </div>
           <div className="splash-workflow" aria-label="Workflow overview">
             <div className="splash-workflow-heading">A clear path to deployment</div>
@@ -875,17 +953,18 @@ function StrategyLandingScreen({ onStart, onOpenBmc }) {
     </PageSection>
   );
 }
+const EMPTY_SECRET_STATUS = {
+  pullSecretStored: false,
+  pullSecretBuiltIn: false,
+  pullSecretReady: false,
+  vaultPasswordAvailable: false,
+  privateKeyStored: false,
+  sshPublicKey: ''
+};
+
 function InstallSecrets({ outputDirectory, httpsEnabled }) {
   const fileInputRef = useRef(null);
-  const emptySecretStatus = {
-    pullSecretStored: false,
-    pullSecretBuiltIn: false,
-    pullSecretReady: false,
-    vaultPasswordAvailable: false,
-    privateKeyStored: false,
-    sshPublicKey: ''
-  };
-  const [status, setStatus] = useState(emptySecretStatus);
+  const [status, setStatus] = useState(EMPTY_SECRET_STATUS);
   const [pullSecretText, setPullSecretText] = useState('');
   const [publicKeyText, setPublicKeyText] = useState('');
   const [message, setMessage] = useState('');
@@ -897,11 +976,11 @@ function InstallSecrets({ outputDirectory, httpsEnabled }) {
     let cancelled = false;
     const load = async () => {
       if (!outputDirectory) {
-        setStatus(emptySecretStatus);
+        setStatus(EMPTY_SECRET_STATUS);
         return;
       }
       try {
-        const response = await fetch(
+        const response = await apiFetch(
           `/api/v1/install-secrets?outputDirectory=${encodeURIComponent(outputDirectory)}`
         );
         const result = await response.json();
@@ -944,7 +1023,7 @@ function InstallSecrets({ outputDirectory, httpsEnabled }) {
     setError('');
     setMessage('');
     try {
-      const response = await fetch(path, {
+      const response = await apiFetch(path, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body)
@@ -1056,7 +1135,7 @@ function InstallSecrets({ outputDirectory, httpsEnabled }) {
     setError('');
     setMessage('');
     try {
-      const response = await fetch(
+      const response = await apiFetch(
         `/api/v1/install-secrets/ssh-private-key?outputDirectory=${encodeURIComponent(outputDirectory)}`
       );
       if (!response.ok) {
@@ -1349,7 +1428,7 @@ function RedfishManagementStep({
     setStatus('');
     try {
       await onSaveEndpoints();
-      setStatus('Redfish BMC profiles saved in SQLite.');
+      setStatus('Redfish BMC profiles saved in PostgreSQL.');
     } catch (saveError) {
       setError(saveError.message);
     }
@@ -1473,7 +1552,7 @@ function RedfishEndpointCard({ endpoint, index, httpsEnabled, onChange, onRemove
 }
 function DiscoveredNodesPage({ nodes, assignments, onAssignmentChange, inventoryItems, onDeleteNode, onAddInventoryItem, newNodeName, onNewNodeNameChange, onRefresh, onUpdateInventory, onBack, isRefreshing, status, error }) {
   const discoveredNodes = nodes.filter((node) => !node.is_placeholder);
-  const unlinkedInventoryItems = inventoryItems;
+  const availableInventoryItems = inventoryItems;
   const selectedInventoryItems = Object.entries(assignments)
     .filter(([, assignment]) => assignment.placeholderUuid)
     .map(([nodeUuid, assignment]) => ({ nodeUuid, uuid: assignment.placeholderUuid }));
@@ -1517,7 +1596,7 @@ function DiscoveredNodesPage({ nodes, assignments, onAssignmentChange, inventory
           <div className="discovery-summary">
             <strong aria-live="polite">{discoveredNodes.length} discovered</strong>
             <span>{unlinkedNodeCount} unlinked</span>
-            <span>{unlinkedInventoryItems.length} inventory names available</span>
+            <span>{availableInventoryItems.length} inventory names available</span>
             <Button variant="secondary" onClick={onRefresh} isDisabled={isRefreshing}>
               {isRefreshing ? 'Refreshing...' : 'Refresh inventory'}
             </Button>
@@ -1540,7 +1619,7 @@ function DiscoveredNodesPage({ nodes, assignments, onAssignmentChange, inventory
           </p>
         )}
 
-        {discoveredNodes.length || unlinkedInventoryItems.length ? (
+        {discoveredNodes.length || availableInventoryItems.length ? (
           <div style={{ overflowX: 'auto', backgroundColor: '#fff', border: '1px solid #d2d2d2', borderRadius: '4px' }}>
             <table className="workflow-discovery-table">
               <thead>
@@ -1623,7 +1702,7 @@ function DiscoveredNodesPage({ nodes, assignments, onAssignmentChange, inventory
                     </tr>
                   );
                 })}
-                {unlinkedInventoryItems.map((item) => {
+                {availableInventoryItems.map((item) => {
                   const linkedNode = selectedInventoryItems.find(({ uuid }) => uuid === item.uuid);
                   const availableNodes = discoveredNodes.filter((node) => {
                     const nodeAssignment = assignments[node.uuid];
@@ -2025,7 +2104,7 @@ const OCP_INSTALL_LABELS = {
 };
 
 async function fetchInstallState() {
-  const response = await fetch('/api/v1/ocp-install');
+  const response = await apiFetch('/api/v1/ocp-install');
   const body = await response.json();
   if (!response.ok) throw new Error(body.error || `Install status returned HTTP ${response.status}.`);
   return body;
@@ -2094,7 +2173,7 @@ function InstallClusterPanel({ httpsEnabled, generatedAt }) {
     setBusy(true);
     setError('');
     try {
-      const response = await fetch('/api/v1/ocp-install', { method: 'POST', headers: OCP_INSTALL_HEADERS });
+      const response = await apiFetch('/api/v1/ocp-install', { method: 'POST', headers: OCP_INSTALL_HEADERS });
       const body = await response.json();
       if (!response.ok) throw new Error(body.error || `Install request failed (HTTP ${response.status}).`);
       refresh();
@@ -2111,7 +2190,7 @@ function InstallClusterPanel({ httpsEnabled, generatedAt }) {
     setBusy(true);
     setError('');
     try {
-      const response = await fetch(`/api/v1/ocp-install?requestId=${encodeURIComponent(requestId)}`, {
+      const response = await apiFetch(`/api/v1/ocp-install?requestId=${encodeURIComponent(requestId)}`, {
         method: 'DELETE',
         headers: OCP_INSTALL_HEADERS,
       });

@@ -7,6 +7,7 @@ import email.message
 import hashlib
 import http.client
 import json
+import ssl
 import threading
 import time
 import unittest
@@ -19,6 +20,12 @@ from test_server import NODE_UUID
 
 class FakeTLSConnection:
     pass
+
+
+# test_two_simultaneous_posts_write_one_request patches server.ssl.SSLSocket
+# inside two threads, and the interleaved patch/restore can leave the fake in
+# place afterwards. Keep the real class so a real TLS listener can be built.
+REAL_SSL_SOCKET = ssl.SSLSocket
 
 
 class OcpInstallApiTests(unittest.TestCase):
@@ -54,6 +61,9 @@ class OcpInstallApiTests(unittest.TestCase):
 
     def plain_http(self, method, path, headers):
         connection = http.client.HTTPConnection(*self.httpd.server_address)
+        # plain_http checks the HTTPS rule, which runs after the admin token
+        # check, so it sends the token like the panel does.
+        headers = dict(headers, Authorization=f"Bearer {self.api_token}")
         connection.request(method, path, headers=headers)
         response = connection.getresponse()
         body = response.read()
@@ -275,3 +285,131 @@ class OcpInstallApiTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OcpInstallAuthTests(unittest.TestCase):
+    def setUp(self):
+        # Undo a leaked FakeTLSConnection patch (see REAL_SSL_SOCKET) so the
+        # server recognizes real TLS connections.
+        patcher = patch.object(ssl, "SSLSocket", REAL_SSL_SOCKET)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        test_server.ApiTests.setUp(self)
+
+    tearDown = test_server.ApiTests.tearDown
+    request = test_server.ApiTests.request
+    report = test_server.ApiTests.report
+    _vault_password = test_server.ApiTests._vault_password
+    _post_inspection = test_server.ApiTests._post_inspection
+    enable = OcpInstallApiTests.enable
+    generate = OcpInstallApiTests.generate
+    GOOD_HEADERS = OcpInstallApiTests.GOOD_HEADERS
+    """The install routes sit behind the admin bearer token (PR #2).
+
+    guard_request runs before the route, so a request without the token gets
+    401 on every method. With the token, GET returns the panel state and,
+    over HTTPS, POST and DELETE behave as they do for the panel.
+    """
+
+    def call(self, method, path="/api/v1/ocp-install", token=None, headers=None, tls=False):
+        import ssl
+
+        if tls:
+            context = ssl.create_default_context()
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+            connection = http.client.HTTPSConnection(*self.https_address, context=context)
+        else:
+            connection = http.client.HTTPConnection(*self.httpd.server_address)
+        sent = dict(self.GOOD_HEADERS if headers is None else headers)
+        if token is not None:
+            sent["Authorization"] = f"Bearer {token}"
+        connection.request(method, path, headers=sent)
+        response = connection.getresponse()
+        body = response.read()
+        connection.close()
+        return response.status, json.loads(body)
+
+    def start_https(self):
+        import ssl
+        import subprocess
+        from pathlib import Path
+
+        cert = Path(self.temp_dir.name) / "test.crt"
+        key = Path(self.temp_dir.name) / "test.key"
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+             "-subj", "/CN=localhost", "-keyout", str(key), "-out", str(cert)],
+            check=True, capture_output=True,
+        )
+        httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.ApiHandler)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        saved = ssl.SSLSocket
+        ssl.SSLSocket = REAL_SSL_SOCKET
+        try:
+            httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
+        finally:
+            ssl.SSLSocket = saved
+        thread = threading.Thread(target=httpd.serve_forever)
+        thread.start()
+        self.https_address = httpd.server_address
+
+        def stop():
+            httpd.shutdown()
+            thread.join()
+            httpd.server_close()
+
+        self.addCleanup(stop)
+
+    def test_install_routes_return_401_without_the_admin_token(self):
+        self.enable()
+        for method in ("GET", "POST", "DELETE"):
+            path = "/api/v1/ocp-install" + ("?requestId=none" if method == "DELETE" else "")
+            status, body = self.call(method, path)
+            self.assertEqual(status, 401, (method, body))
+            status, body = self.call(method, path, token="wrong-token")
+            self.assertEqual(status, 401, (method, body))
+        self.assertFalse((server.ANSIBLE_WORKING_DIR / "ocp-install-requests").exists())
+
+    def test_install_get_returns_200_with_the_admin_token(self):
+        self.enable()
+        status, body = self.call("GET", token=self.api_token)
+        self.assertEqual(status, 200, body)
+        self.assertTrue(body["enabled"])
+        self.assertEqual(body["status"], {"state": "none"})
+
+    def test_install_post_and_delete_work_with_the_admin_token_over_https(self):
+        self.enable()
+        self.generate()
+        self.start_https()
+        # Without the token, HTTPS alone is not enough.
+        status, body = self.call("POST", tls=True)
+        self.assertEqual(status, 401, body)
+        self.assertFalse((server.ANSIBLE_WORKING_DIR / "ocp-install-requests").exists())
+
+        status, body = self.call("GET", token=self.api_token, tls=True)
+        self.assertEqual(status, 200, body)
+        self.assertTrue(body["ready"], body)
+
+        status, body = self.call("POST", token=self.api_token, tls=True)
+        self.assertEqual(status, 202, body)
+        request_id = body["requestId"]
+        path = server.ANSIBLE_WORKING_DIR / "ocp-install-requests" / f"{request_id}.json"
+        self.assertTrue(path.exists())
+
+        url = f"/api/v1/ocp-install?requestId={request_id}"
+        status, body = self.call("DELETE", url, tls=True)
+        self.assertEqual(status, 401, body)
+        self.assertTrue(path.exists())
+        status, body = self.call("DELETE", url, token=self.api_token, tls=True)
+        self.assertEqual((status, body), (200, {"cancelled": True}))
+        self.assertFalse(path.exists())
+
+    def test_install_post_with_the_token_still_needs_the_csrf_header(self):
+        self.enable()
+        self.generate()
+        self.start_https()
+        status, body = self.call("POST", token=self.api_token, headers={}, tls=True)
+        self.assertEqual(status, 403, body)
+        self.assertFalse((server.ANSIBLE_WORKING_DIR / "ocp-install-requests").exists())

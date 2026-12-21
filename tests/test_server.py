@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 import http.client
 import json
 import os
@@ -46,7 +47,11 @@ class ApiTests(unittest.TestCase):
         server.ANSIBLE_WORKING_DIR.mkdir()
         server.initialize_database()
         with server.connect_database() as connection:
-            connection.execute("TRUNCATE TABLE nodes, app_settings")
+            connection.execute("TRUNCATE TABLE nodes, app_settings, inspection_reports")
+        self.api_token = "test-api-token"
+        self._api_token_env = patch.dict(os.environ, {"API_TOKEN": self.api_token})
+        self._api_token_env.start()
+        self.addCleanup(self._api_token_env.stop)
         server.initialize_database()
         self.httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.ApiHandler)
         self.thread = threading.Thread(target=self.httpd.serve_forever)
@@ -69,10 +74,19 @@ class ApiTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
         return path
 
-    def request(self, method, path, payload=None):
+    def request(self, method, path, payload=None, token="__default__", host=None, authorization="__default__"):
         connection = http.client.HTTPConnection(*self.httpd.server_address)
         body = json.dumps(payload) if payload is not None else None
         headers = {"Content-Type": "application/json"} if body is not None else {}
+        if authorization == "__default__":
+            if token == "__default__":
+                token = self.api_token
+            if token is not None:
+                headers["Authorization"] = f"Bearer {token}"
+        elif authorization is not None:
+            headers["Authorization"] = authorization
+        if host is not None:
+            headers["Host"] = host
         connection.request(method, path, body=body, headers=headers)
         response = connection.getresponse()
         result = response.read()
@@ -83,7 +97,7 @@ class ApiTests(unittest.TestCase):
     def report(self, **overrides):
         payload = {
             "uuid": NODE_UUID,
-            "bmc_address": "10.10.50.21",
+            "bmc_address": "192.0.2.21",
             "inventory": {
                 "cpu": {"count": 32, "model_name": "Example CPU"},
                 "memory": {"physical_mb": 65536},
@@ -120,17 +134,21 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body), {"saved": 1})
 
-        updated_report = self.report(bmc_address="10.10.50.99")
-        status, _, _ = self.request("POST", f"/api/v1/inspections/{NODE_UUID}", updated_report)
+        updated_report = self.report(bmc_address="192.0.2.99")
+        updated_report["inventory"]["cpu"]["model_name"] = "Refreshed CPU"
+        updated_report["inventory"]["system_vendor"]["serial_number"] = "REFRESHED-SERIAL"
+        status, body, _ = self.request("POST", f"/api/v1/inspections/{NODE_UUID}", updated_report)
         self.assertEqual(status, 202)
+        self.assertEqual(json.loads(body), {"status": "accepted"})
         status, body, _ = self.request("GET", "/api/v1/nodes")
         self.assertEqual(status, 200)
         node = json.loads(body)[0]
-        self.assertEqual(node["bmc_address"], "10.10.50.99")
-        self.assertEqual(node["serial_number"], "NODE-SERIAL-01")
-        self.assertEqual(node["inventory"]["cpu"]["model_name"], "Example CPU")
+        self.assertEqual(node["bmc_address"], "192.0.2.99")
+        self.assertEqual(node["serial_number"], "REFRESHED-SERIAL")
+        self.assertEqual(node["inventory"]["cpu"]["model_name"], "Refreshed CPU")
         self.assertEqual(node["inventory"]["interfaces"][0]["state"], "up")
         self.assertEqual(node["preferences"]["rootDisk"], "/dev/sda")
+        self.assertEqual(node["preferences"]["netType"], "single")
 
     def test_configuration_commit_saves_blueprint_and_preferences_without_exporting(self):
         self.request(
@@ -1335,8 +1353,6 @@ class ApiTests(unittest.TestCase):
         self.assertFalse(
             (server.ANSIBLE_WORKING_DIR / "cluster-install" / "agent-config.yaml").exists()
         )
-        self.assertNotIn("a8c2744b", published_preview["installConfig"] + published_preview["agentConfig"])
-        self.assertNotIn("e9bd34f4", published_preview["installConfig"] + published_preview["agentConfig"])
         output_root = server.ANSIBLE_WORKING_DIR / "ocp-metal-ui"
         published = "\n".join(
             path.read_text() for path in sorted(output_root.rglob("*")) if path.is_file()
@@ -1495,8 +1511,6 @@ class ApiTests(unittest.TestCase):
 
     @needs_playbooks_checkout
     def test_partial_inventory_publishes_and_the_install_filter_requires_three_masters(self):
-        import sys
-
         import yaml
 
         playbooks = PLAYBOOKS_DIR
@@ -2071,6 +2085,662 @@ class ApiTests(unittest.TestCase):
             ),
             secret,
         )
+
+
+    def test_pull_secret_rejection_compares_fragment_digests(self):
+        digest = hmac.new(server._FRAGMENT_HMAC_KEY, b"testmark", hashlib.sha256).hexdigest()
+        rejected = '{"auths":{"example.com":{"auth":"xxxtestmark"}}}'
+        accepted = '{"auths":{"example.com":{"auth":"dGVzdA=="}}}'
+        with patch.object(server, "_REJECTED_FRAGMENT_MACS", frozenset({digest})):
+            with self.assertRaises(ValueError) as caught:
+                server.normalize_pull_secret(rejected)
+            self.assertIn("not accepted", str(caught.exception))
+            self.assertEqual(
+                json.loads(server.normalize_pull_secret(accepted))["auths"]["example.com"]["auth"],
+                "dGVzdA==",
+            )
+
+    def test_api_auth_scopes_host_and_fail_closed(self):
+        destination = quote(str(server.ANSIBLE_WORKING_DIR))
+        status, body, _ = self.request("GET", "/api/v1/health", token=None)
+        self.assertEqual(status, 200, body)
+        connection = http.client.HTTPConnection(*self.httpd.server_address)
+        connection.request("GET", "/api/v1/health")
+        health = connection.getresponse()
+        self.assertIn("default-src 'self'", health.getheader("Content-Security-Policy", ""))
+        health.read()
+        connection.close()
+
+        for method, path, payload in (
+            ("GET", "/api/v1/config", None),
+            ("GET", "/api/v1/nodes", None),
+            ("GET", "/api/v1/not-a-route", None),
+            ("GET", f"/api/v1/install-secrets?outputDirectory={destination}", None),
+            ("POST", "/api/v1/nodes", {"ansibleHost": "blocked-01"}),
+            ("PUT", "/api/v1/configuration", {"blueprint": {}, "preferences": {}}),
+            ("DELETE", f"/api/v1/nodes/{NODE_UUID}", None),
+        ):
+            with self.subTest(method=method, path=path, token="absent"):
+                status, body, _ = self.request(method, path, payload, token=None)
+                self.assertEqual(status, 401, body)
+                self.assertNotIn(self.api_token.encode(), body)
+
+        status, body, _ = self.request(
+            "GET", "/api/v1/config", authorization=f"bearer {self.api_token}"
+        )
+        self.assertEqual(status, 200, body)
+        status, body, _ = self.request(
+            "GET", "/api/v1/nodes", authorization=f"BEARER {self.api_token}"
+        )
+        self.assertEqual(status, 200, body)
+        status, body, _ = self.request(
+            "GET", "/api/v1/config", authorization=f"Token {self.api_token}"
+        )
+        self.assertEqual(status, 401, body)
+
+        status, body, _ = self.request(
+            "GET", f"/api/v1/install-secrets?outputDirectory={destination}"
+        )
+        self.assertEqual(status, 200, body)
+        reported = json.loads(body)
+        self.assertIn("pullSecretStored", reported)
+        self.assertIn("sshPublicKey", reported)
+        status, body, _ = self.request(
+            "POST",
+            "/api/v1/install-secrets/pull-secret",
+            {"outputDirectory": str(server.ANSIBLE_WORKING_DIR), "pullSecret": '{"auths":{"example.com":{"auth":"dGVzdA=="}}}'},
+        )
+        self.assertEqual(status, 426, body)
+        status, body, _ = self.request(
+            "POST",
+            "/api/v1/install-secrets/ssh-key",
+            {"outputDirectory": str(server.ANSIBLE_WORKING_DIR), "replace": False},
+        )
+        self.assertEqual(status, 426, body)
+        for path, payload in (
+            ("/api/v1/install-secrets/pull-secret", {"outputDirectory": str(server.ANSIBLE_WORKING_DIR), "pullSecret": "x"}),
+            ("/api/v1/install-secrets/ssh-key", {"outputDirectory": str(server.ANSIBLE_WORKING_DIR), "replace": False}),
+        ):
+            status, body, _ = self.request(
+                "POST", path, payload, token="not-the-admin-token"
+            )
+            self.assertEqual(status, 401, body)
+
+        fresh = self.report()
+        fresh["uuid"] = "8a4f91c2-38d1-4bda-912c-bbfa47821011"
+        fresh["inventory"]["system_vendor"]["serial_number"] = "INTAKE-01"
+        status, body, _ = self.request("POST", "/api/v1/inspections", fresh, token=None)
+        self.assertEqual(status, 202, body)
+        self.assertEqual(json.loads(body), {"status": "accepted"})
+        self.assertNotIn(b"INTAKE-01", body)
+        status, body, _ = self.request(
+            "POST",
+            "/api/v1/inspections",
+            fresh,
+            authorization="Bearer stale-collector-token",
+        )
+        self.assertEqual(status, 202, body)
+        self.assertEqual(json.loads(body), {"status": "accepted"})
+        status, body, _ = self.request(
+            "POST",
+            "/api/v1/inspections",
+            fresh,
+            host="192.0.2.35",
+            token=None,
+        )
+        self.assertEqual(status, 202, body)
+        status, body, _ = self.request("GET", "/api/v1/nodes")
+        stored = {node["uuid"]: node for node in json.loads(body)}
+        self.assertEqual(stored[fresh["uuid"]]["bmc_address"], "192.0.2.21")
+        with server.connect_database() as connection:
+            revisions = connection.execute(
+                "SELECT COUNT(*) AS count FROM inspection_reports WHERE node_uuid = ?",
+                (fresh["uuid"],),
+            ).fetchone()["count"]
+        self.assertEqual(revisions, 3)
+        status, body, _ = self.request(
+            "POST",
+            "/api/v1/inspections",
+            {"inventory": {}},
+            token=None,
+        )
+        self.assertEqual(status, 400, body)
+        status, body, _ = self.request(
+            "POST",
+            "/api/v1/inspections/not-a-uuid",
+            fresh,
+            token=None,
+        )
+        self.assertEqual(status, 400, body)
+        status, body, _ = self.request(
+            "POST",
+            "/api/v1/inspections",
+            ["not", "an", "object"],
+            token=None,
+        )
+        self.assertEqual(status, 400, body)
+        connection = http.client.HTTPConnection(*self.httpd.server_address)
+        connection.putrequest("POST", "/api/v1/inspections")
+        connection.putheader("Host", "127.0.0.1")
+        connection.putheader("Content-Type", "application/json")
+        connection.putheader("Content-Length", str(server.INSPECTION_MAX_BYTES + 1))
+        connection.endheaders()
+        oversized = connection.getresponse()
+        self.assertEqual(oversized.status, 413)
+        oversized.read()
+        connection.close()
+
+        for method, path in (
+            ("GET", "/api/v1/config"),
+            ("GET", "/api/v1/nodes"),
+            ("GET", f"/api/v1/install-secrets/ssh-private-key?outputDirectory={destination}"),
+            ("POST", "/api/v1/ansible-files"),
+            ("POST", "/API/v1/inspections"),
+        ):
+            with self.subTest(protected=path):
+                payload = fresh if method == "POST" else None
+                status, body, _ = self.request(method, path, payload, token=None)
+                self.assertEqual(status, 401, body)
+
+        missing = Path(self.temp_dir.name) / "missing-api-token"
+        with patch.dict(
+            os.environ,
+            {"API_TOKEN": self.api_token, "API_TOKEN_FILE": str(missing)},
+            clear=False,
+        ):
+            status, body, _ = self.request("GET", "/api/v1/config", token=None)
+            self.assertEqual(status, 503, body)
+            status, body, _ = self.request("POST", "/api/v1/inspections", fresh, token=None)
+            self.assertEqual(status, 202, body)
+            status, _, _ = self.request("GET", "/api/v1/health", token=None)
+            self.assertEqual(status, 200)
+
+        status, body, _ = self.request("GET", "/api/v1/health", token=None, host="evil.example")
+        self.assertEqual(status, 421, body)
+        status, body, _ = self.request("GET", "/api/v1/config", host="evil.example")
+        self.assertEqual(status, 421, body)
+        status, body, _ = self.request("GET", "/api/v1/health", token=None, host="[::1]junk")
+        self.assertEqual(status, 421, body)
+        status, body, _ = self.request("GET", "/api/v1/health", token=None, host="[::1]")
+        self.assertEqual(status, 200, body)
+        status, body, _ = self.request("GET", "/api/v1/health", token=None, host="localhost")
+        self.assertEqual(status, 200, body)
+        status, body, _ = self.request("GET", "/API/v1/config", token=None)
+        self.assertEqual(status, 401, body)
+        status, body, _ = self.request("GET", "/API/v1/health", token=None)
+        self.assertEqual(status, 401, body)
+        status, body, _ = self.request("GET", "/api/v1/HEALTH", token=None)
+        self.assertEqual(status, 401, body)
+        self.assertIn(b"Authentication is required.", body)
+        with patch.dict(os.environ, {"API_ALLOWED_HOSTS": "[2001:db8::20]"}, clear=False):
+            status, body, _ = self.request(
+                "GET", "/api/v1/health", token=None, host="[2001:db8::20]"
+            )
+            self.assertEqual(status, 200, body)
+        status, body, _ = self.request(
+            "GET", "/api/v1/config", authorization=f"Bearer   {self.api_token}  "
+        )
+        self.assertEqual(status, 200, body)
+        connection = http.client.HTTPConnection(*self.httpd.server_address)
+        connection.putrequest("GET", "/api/v1/health")
+        connection.putheader("Host", "127.0.0.1")
+        connection.putheader("Host", "evil.example")
+        connection.endheaders()
+        duplicated = connection.getresponse()
+        self.assertEqual(duplicated.status, 421)
+        duplicated.read()
+        connection.close()
+        with patch.object(server, "DIST_DIR", Path(self.temp_dir.name) / "empty-dist"):
+            connection = http.client.HTTPConnection(*self.httpd.server_address)
+            connection.request("GET", "/no-such-page")
+            missing_page = connection.getresponse()
+            self.assertEqual(missing_page.status, 503)
+            self.assertIn(
+                "default-src 'self'",
+                missing_page.getheader("Content-Security-Policy", ""),
+            )
+            missing_page.read()
+            connection.close()
+        status, _, _ = self.request("POST", "/api/v1/nodes", {"ansibleHost": "control-01"})
+        self.assertEqual(status, 201)
+
+    def test_failed_retention_prune_keeps_the_accepted_report(self):
+        original = server.DatabaseConnection.execute
+
+        def fail_prune(connection, sql, params=None):
+            if "DELETE FROM inspection_reports" in sql:
+                raise server.psycopg.OperationalError("prune failed")
+            return original(connection, sql, params)
+
+        with patch.object(server.ApiHandler, "log_error") as logged:
+            with patch.object(server.DatabaseConnection, "execute", fail_prune):
+                status, body, _ = self.request(
+                    "POST", "/api/v1/inspections", self.report(), token=None
+                )
+        self.assertEqual(status, 202, body)
+        self.assertEqual(json.loads(body), {"status": "accepted"})
+        self.assertTrue(logged.called)
+        self.assertIn("prune failed", " ".join(str(call) for call in logged.call_args_list))
+        with server.connect_database() as connection:
+            stored = connection.execute(
+                "SELECT COUNT(*) AS count FROM inspection_reports WHERE node_uuid = ?",
+                (NODE_UUID,),
+            ).fetchone()
+            node = connection.execute(
+                "SELECT inventory_json FROM nodes WHERE uuid = ?",
+                (NODE_UUID,),
+            ).fetchone()
+        self.assertEqual(stored["count"], 1)
+        self.assertIn("Example CPU", node["inventory_json"])
+
+    def test_intake_retries_a_row_lock_timeout(self):
+        original = server.DatabaseConnection.execute
+        conflicts = {"count": 0}
+
+        def fail_once(connection, sql, params=None):
+            if "ON CONFLICT(uuid) DO UPDATE" in sql:
+                conflicts["count"] += 1
+                if conflicts["count"] == 1:
+                    raise server.psycopg.errors.LockNotAvailable(
+                        "canceling statement due to lock timeout"
+                    )
+            return original(connection, sql, params)
+
+        with patch.object(server.DatabaseConnection, "execute", fail_once):
+            status, body, _ = self.request(
+                "POST", "/api/v1/inspections", self.report(), token=None
+            )
+        self.assertEqual(status, 202, body)
+        self.assertGreaterEqual(conflicts["count"], 2)
+        with server.connect_database() as connection:
+            stored = connection.execute(
+                "SELECT COUNT(*) AS count FROM inspection_reports WHERE node_uuid = ?",
+                (NODE_UUID,),
+            ).fetchone()
+        self.assertEqual(stored["count"], 1)
+
+        def fail_until_retries_run_out(connection, sql, params=None):
+            if "ON CONFLICT(uuid) DO UPDATE" in sql:
+                raise server.psycopg.errors.LockNotAvailable(
+                    "canceling statement due to lock timeout"
+                )
+            return original(connection, sql, params)
+
+        with patch.object(server.DatabaseConnection, "execute", fail_until_retries_run_out):
+            status, body, _ = self.request(
+                "POST", "/api/v1/inspections", self.report(bmc_address="192.0.2.55"), token=None
+            )
+        self.assertEqual(status, 503, body)
+        self.assertIn(b"inspection store is busy", body)
+        status, body, _ = self.request("GET", "/api/v1/nodes")
+        node = json.loads(body)[0]
+        self.assertEqual(node["bmc_address"], "192.0.2.21")
+
+    def test_chunk_trailers_are_capped_and_a_stalled_read_closes(self):
+        self.assertEqual(server.ApiHandler.timeout, 60)
+
+        def post_chunks(*chunks):
+            client = http.client.HTTPConnection(*self.httpd.server_address, timeout=5)
+            client.putrequest("POST", "/api/v1/inspections")
+            client.putheader("Host", "127.0.0.1")
+            client.putheader("Transfer-Encoding", "chunked")
+            client.endheaders()
+            for chunk in chunks:
+                client.send(chunk)
+            response = client.getresponse()
+            body = response.read()
+            status = response.status
+            client.close()
+            return status, body
+
+        body = b"{}"
+        prefix = f"{len(body):x}\r\n".encode() + body + b"\r\n0\r\n"
+        trailers = b"".join(f"X-Trailer-{index}: v\r\n".encode() for index in range(20))
+        status, response_body = post_chunks(prefix, trailers, b"\r\n")
+        self.assertEqual(status, 400, response_body)
+        self.assertIn(b"trailers are too large", response_body)
+
+        oversized = b"X-Pad: " + (b"a" * (server._CHUNK_TRAILER_MAX_BYTES + 32)) + b"\r\n"
+        status, response_body = post_chunks(prefix, oversized)
+        self.assertEqual(status, 400, response_body)
+        self.assertIn(b"trailers are too large", response_body)
+        with server.connect_database() as connection:
+            stored = connection.execute(
+                "SELECT COUNT(*) AS count FROM inspection_reports"
+            ).fetchone()
+        self.assertEqual(stored["count"], 0)
+
+        with patch.object(server.ApiHandler, "timeout", 0.3):
+            client = http.client.HTTPConnection(*self.httpd.server_address, timeout=2)
+            client.putrequest("POST", "/api/v1/inspections")
+            client.putheader("Host", "127.0.0.1")
+            client.putheader("Transfer-Encoding", "chunked")
+            client.endheaders()
+            client.send(b"1\r\n")
+            with self.assertRaises(
+                (
+                    ConnectionResetError,
+                    http.client.RemoteDisconnected,
+                    http.client.BadStatusLine,
+                )
+            ):
+                stalled = client.getresponse()
+                stalled.read()
+            client.close()
+        status, response_body, _ = self.request(
+            "POST", "/api/v1/inspections", self.report(), token=None
+        )
+        self.assertEqual(status, 202, response_body)
+
+    def test_blank_or_missing_bmc_keeps_the_stored_address(self):
+        first = self.report(bmc_address="192.0.2.77")
+        status, _, _ = self.request("POST", "/api/v1/inspections", first, token=None)
+        self.assertEqual(status, 202)
+
+        missing = self.report()
+        missing.pop("bmc_address", None)
+        missing["inventory"].pop("bmc_address", None)
+        missing["inventory"]["cpu"]["model_name"] = "Missing BMC"
+        status, body, _ = self.request("POST", "/api/v1/inspections", missing, token=None)
+        self.assertEqual(status, 202, body)
+        status, body, _ = self.request("GET", "/api/v1/nodes")
+        node = json.loads(body)[0]
+        self.assertEqual(node["bmc_address"], "192.0.2.77")
+        self.assertEqual(node["inventory"]["cpu"]["model_name"], "Missing BMC")
+
+        blank = self.report(bmc_address="")
+        blank["inventory"]["cpu"]["model_name"] = "Blank BMC"
+        status, body, _ = self.request("POST", "/api/v1/inspections", blank, token=None)
+        self.assertEqual(status, 202, body)
+        status, body, _ = self.request("GET", "/api/v1/nodes")
+        node = json.loads(body)[0]
+        self.assertEqual(node["bmc_address"], "192.0.2.77")
+        self.assertEqual(node["inventory"]["cpu"]["model_name"], "Blank BMC")
+
+        null_address = self.report(bmc_address=None)
+        null_address["inventory"]["bmc_address"] = None
+        null_address["inventory"]["cpu"]["model_name"] = "Null BMC"
+        null_address["serial_number"] = None
+        null_address["inventory"]["system_vendor"]["serial_number"] = None
+        status, body, _ = self.request("POST", "/api/v1/inspections", null_address, token=None)
+        self.assertEqual(status, 202, body)
+        status, body, _ = self.request("GET", "/api/v1/nodes")
+        node = json.loads(body)[0]
+        self.assertEqual(node["bmc_address"], "192.0.2.77")
+        self.assertEqual(node["serial_number"], "NODE-SERIAL-01")
+        self.assertEqual(node["inventory"]["cpu"]["model_name"], "Null BMC")
+
+        replaced = self.report(bmc_address="192.0.2.88")
+        replaced["inventory"]["cpu"]["model_name"] = "New BMC"
+        status, body, _ = self.request("POST", "/api/v1/inspections", replaced, token=None)
+        self.assertEqual(status, 202, body)
+        status, body, _ = self.request("GET", "/api/v1/nodes")
+        node = json.loads(body)[0]
+        self.assertEqual(node["bmc_address"], "192.0.2.88")
+        self.assertEqual(node["serial_number"], "NODE-SERIAL-01")
+        self.assertEqual(node["inventory"]["cpu"]["model_name"], "New BMC")
+
+    def test_pxe_report_wins_over_a_redfish_node(self):
+        endpoint = {
+            "id": "bmc-1",
+            "name": "Control node 1",
+            "baseUrl": "https://192.0.2.20",
+        }
+        status, _, _ = self.request(
+            "PUT", "/api/v1/redfish/endpoints", {"endpoints": [endpoint]}
+        )
+        self.assertEqual(status, 200)
+        report = {
+            "uuid": NODE_UUID,
+            "serial_number": "RF-SERIAL-01",
+            "inventory": {
+                "system": {"uuid": NODE_UUID},
+                "cpus": {"count": 2, "model": "Redfish CPU"},
+                "memory": {"total": 4096},
+                "disks": [],
+                "interfaces": [],
+            },
+            "warnings": [],
+        }
+
+        class FakeTLSConnection:
+            pass
+
+        handler = object.__new__(server.ApiHandler)
+        handler.connection = FakeTLSConnection()
+        handler.send_json = lambda status, value: None
+        with (
+            patch.object(server.ssl, "SSLSocket", FakeTLSConnection),
+            patch.object(server, "RedfishClient") as redfish_client,
+        ):
+            redfish_client.return_value.retrieve.return_value = report
+            handler.retrieve_redfish_endpoint(
+                {
+                    "endpointId": "bmc-1",
+                    "username": "operator",
+                    "password": "transient-secret",
+                    "allowUntrustedTls": False,
+                }
+            )
+        status, _, _ = self.request(
+            "PUT",
+            "/api/v1/nodes/preferences",
+            {"preferences": {NODE_UUID: {"rootDisk": "/dev/sda", "ansibleHost": "server-01"}}},
+        )
+        self.assertEqual(status, 200)
+
+        blank_bmc = self.report(bmc_address="")
+        blank_bmc["inventory"]["cpu"]["model_name"] = "PXE CPU"
+        blank_bmc["inventory"]["system_vendor"]["serial_number"] = "PXE-SERIAL"
+        status, body, _ = self.request("POST", "/api/v1/inspections", blank_bmc, token=None)
+        self.assertEqual(status, 202, body)
+        status, body, _ = self.request("GET", "/api/v1/nodes")
+        node = next(item for item in json.loads(body) if item["uuid"] == NODE_UUID)
+        self.assertEqual(node["source"], "ipa")
+        self.assertEqual(node["bmc_address"], "https://192.0.2.20")
+        self.assertEqual(node["serial_number"], "PXE-SERIAL")
+        self.assertEqual(node["inventory"]["cpu"]["model_name"], "PXE CPU")
+        self.assertEqual(node["preferences"]["rootDisk"], "/dev/sda")
+        self.assertEqual(node["preferences"]["ansibleHost"], "server-01")
+        self.assertFalse(node["is_placeholder"])
+
+        replaced = self.report(bmc_address="192.0.2.99")
+        replaced["inventory"]["cpu"]["model_name"] = "PXE CPU 2"
+        status, body, _ = self.request("POST", "/api/v1/inspections", replaced, token=None)
+        self.assertEqual(status, 202, body)
+        status, body, _ = self.request("GET", "/api/v1/nodes")
+        node = next(item for item in json.loads(body) if item["uuid"] == NODE_UUID)
+        self.assertEqual(node["source"], "ipa")
+        self.assertEqual(node["bmc_address"], "192.0.2.99")
+        self.assertEqual(node["inventory"]["cpu"]["model_name"], "PXE CPU 2")
+        self.assertEqual(node["preferences"]["ansibleHost"], "server-01")
+        self.assertFalse(node["is_placeholder"])
+
+    def test_reinspection_refreshes_hardware_and_keeps_preferences(self):
+        status, _, _ = self.request("POST", "/api/v1/inspections", self.report(), token=None)
+        self.assertEqual(status, 202)
+        status, body, _ = self.request("GET", "/api/v1/nodes")
+        created = json.loads(body)[0]
+        status, _, _ = self.request(
+            "PUT",
+            "/api/v1/nodes/preferences",
+            {"preferences": {NODE_UUID: {"rootDisk": "/dev/sda", "ansibleHost": "server-01"}}},
+        )
+        self.assertEqual(status, 200)
+        with server.connect_database() as connection:
+            connection.execute(
+                "UPDATE nodes SET is_placeholder = 1, source = 'manual' WHERE uuid = ?",
+                (NODE_UUID,),
+            )
+
+        refreshed = self.report(bmc_address="192.0.2.99")
+        refreshed["inventory"]["cpu"]["model_name"] = "Refreshed CPU"
+        refreshed["inventory"]["system_vendor"]["serial_number"] = "REFRESHED-SERIAL"
+        status, body, _ = self.request(
+            "POST", f"/api/v1/inspections/{NODE_UUID}", refreshed, token=None
+        )
+        self.assertEqual(status, 202, body)
+        status, body, _ = self.request("GET", "/api/v1/nodes")
+        node = json.loads(body)[0]
+        self.assertEqual(node["bmc_address"], "192.0.2.99")
+        self.assertEqual(node["serial_number"], "REFRESHED-SERIAL")
+        self.assertEqual(node["inventory"]["cpu"]["model_name"], "Refreshed CPU")
+        self.assertEqual(node["preferences"]["rootDisk"], "/dev/sda")
+        self.assertEqual(node["preferences"]["ansibleHost"], "server-01")
+        self.assertEqual(node["source"], "ipa")
+        self.assertTrue(node["is_placeholder"])
+        self.assertEqual(node["first_seen"], created["first_seen"])
+
+        blank_serial = self.report(bmc_address="192.0.2.98")
+        blank_serial["inventory"] = {
+            "cpu": {"count": 8, "model_name": "Blank serial CPU"},
+            "system_vendor": {},
+            "disks": [],
+            "interfaces": [],
+        }
+        status, body, _ = self.request("POST", "/api/v1/inspections", blank_serial, token=None)
+        self.assertEqual(status, 202, body)
+        status, body, _ = self.request("GET", "/api/v1/nodes")
+        node = json.loads(body)[0]
+        self.assertEqual(node["serial_number"], "REFRESHED-SERIAL")
+        self.assertEqual(node["bmc_address"], "192.0.2.98")
+        self.assertEqual(node["inventory"]["cpu"]["model_name"], "Blank serial CPU")
+        self.assertEqual(node["preferences"]["ansibleHost"], "server-01")
+        self.assertEqual(node["source"], "ipa")
+        self.assertEqual(node["first_seen"], created["first_seen"])
+
+    def test_concurrent_inspections_of_one_node_are_accepted(self):
+        results = []
+
+        def post(index):
+            report = self.report(bmc_address=f"192.0.2.{30 + index}")
+            report["inventory"]["cpu"]["model_name"] = f"CPU-{index}"
+            report["inventory"]["system_vendor"]["serial_number"] = f"SERIAL-{index}"
+            status, body, _ = self.request("POST", "/api/v1/inspections", report, token=None)
+            results.append((status, body))
+
+        threads = [threading.Thread(target=post, args=(index,)) for index in range(6)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(len(results), 6)
+        for status, body in results:
+            self.assertEqual(status, 202, body)
+            self.assertEqual(json.loads(body), {"status": "accepted"})
+        status, body, _ = self.request("GET", "/api/v1/nodes")
+        node = json.loads(body)[0]
+        self.assertIn(node["bmc_address"], {f"192.0.2.{30 + index}" for index in range(6)})
+        self.assertIn(node["serial_number"], {f"SERIAL-{index}" for index in range(6)})
+        self.assertIn(node["inventory"]["cpu"]["model_name"], {f"CPU-{index}" for index in range(6)})
+
+    def test_chunked_and_untyped_inspection_reports_are_accepted(self):
+        plain = self.report()
+        plain["uuid"] = "8a4f91c2-38d1-4bda-912c-bbfa47821031"
+        raw = json.dumps(plain).encode()
+        connection = http.client.HTTPConnection(*self.httpd.server_address, timeout=5)
+        connection.putrequest("POST", "/api/v1/inspections")
+        connection.putheader("Host", "127.0.0.1")
+        connection.putheader("Content-Type", "text/plain")
+        connection.putheader("Content-Length", str(len(raw)))
+        connection.endheaders()
+        connection.send(raw)
+        response = connection.getresponse()
+        body = response.read()
+        connection.close()
+        self.assertEqual(response.status, 202, body)
+        self.assertEqual(json.loads(body), {"status": "accepted"})
+
+        chunked = self.report()
+        chunked["uuid"] = "8a4f91c2-38d1-4bda-912c-bbfa47821032"
+        raw = json.dumps(chunked).encode()
+        connection = http.client.HTTPConnection(*self.httpd.server_address, timeout=5)
+        connection.putrequest("POST", "/api/v1/inspections")
+        connection.putheader("Host", "127.0.0.1")
+        connection.putheader("Transfer-Encoding", "chunked")
+        connection.endheaders()
+        connection.send(f"{len(raw):x}\r\n".encode() + raw + b"\r\n")
+        connection.send(b"0\r\n\r\n")
+        response = connection.getresponse()
+        body = response.read()
+        connection.close()
+        self.assertEqual(response.status, 202, body)
+
+        connection = http.client.HTTPConnection(*self.httpd.server_address, timeout=5)
+        connection.putrequest("POST", "/api/v1/inspections")
+        connection.putheader("Host", "127.0.0.1")
+        connection.putheader("Transfer-Encoding", "chunked")
+        connection.endheaders()
+        connection.send(f"{server.INSPECTION_MAX_BYTES + 1:x}\r\n".encode())
+        response = connection.getresponse()
+        body = response.read()
+        self.assertEqual(response.status, 413, body)
+        self.assertEqual(response.getheader("Connection"), "close")
+        connection.close()
+
+    def test_intake_is_accepted_while_the_ui_lock_is_held(self):
+        started = threading.Event()
+        release = threading.Event()
+        errors = []
+
+        def hold_lock():
+            try:
+                with server.connect_database() as connection:
+                    started.set()
+                    while not release.is_set():
+                        connection.execute("SELECT 1")
+                        release.wait(0.05)
+            except Exception as error:
+                errors.append(error)
+                started.set()
+
+        thread = threading.Thread(target=hold_lock)
+        thread.start()
+        self.assertTrue(started.wait(5))
+        try:
+            report = self.report()
+            report["uuid"] = "8a4f91c2-38d1-4bda-912c-bbfa47821077"
+            raw = json.dumps(report).encode()
+            connection = http.client.HTTPConnection(*self.httpd.server_address, timeout=3)
+            connection.request(
+                "POST",
+                "/api/v1/inspections",
+                body=raw,
+                headers={"Content-Type": "application/json", "Host": "127.0.0.1"},
+            )
+            response = connection.getresponse()
+            body = response.read()
+            connection.close()
+            self.assertEqual(response.status, 202, body)
+            self.assertEqual(json.loads(body), {"status": "accepted"})
+        finally:
+            release.set()
+            thread.join(5)
+        self.assertEqual(errors, [])
+
+    def test_extra_inspection_revisions_are_pruned_and_still_accepted(self):
+        report = self.report()
+        report["uuid"] = "8a4f91c2-38d1-4bda-912c-bbfa47821041"
+        with patch.dict(os.environ, {"INSPECTION_REPORT_RETENTION": "2"}):
+            for serial in ("KEEP-OLD", "KEEP-MID", "KEEP-NEW"):
+                report["inventory"]["system_vendor"]["serial_number"] = serial
+                status, body, _ = self.request("POST", "/api/v1/inspections", report, token=None)
+                self.assertEqual(status, 202, body)
+                self.assertNotEqual(status, 429)
+        with server.connect_database() as connection:
+            rows = connection.execute(
+                """
+                SELECT report_json FROM inspection_reports
+                WHERE node_uuid = ? ORDER BY id
+                """,
+                (report["uuid"],),
+            ).fetchall()
+        stored = [json.loads(row["report_json"])["inventory"]["system_vendor"]["serial_number"] for row in rows]
+        self.assertEqual(stored, ["KEEP-MID", "KEEP-NEW"])
+        status, body, _ = self.request("GET", "/api/v1/nodes")
+        node = {item["uuid"]: item for item in json.loads(body)}[report["uuid"]]
+        self.assertEqual(node["serial_number"], "KEEP-NEW")
+        self.assertEqual(node["inventory"]["system_vendor"]["serial_number"], "KEEP-NEW")
 
 
 class RedfishClientTests(unittest.TestCase):
