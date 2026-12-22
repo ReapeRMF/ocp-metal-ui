@@ -46,7 +46,7 @@ class ApiTests(unittest.TestCase):
         server.ANSIBLE_WORKING_DIR.mkdir()
         server.initialize_database()
         with server.connect_database() as connection:
-            connection.execute("TRUNCATE TABLE nodes, app_settings")
+            connection.execute("TRUNCATE TABLE nodes, app_settings CASCADE")
         server.initialize_database()
         self.httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.ApiHandler)
         self.thread = threading.Thread(target=self.httpd.serve_forever)

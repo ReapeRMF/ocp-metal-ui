@@ -1,0 +1,456 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ocp-airgap:hardware-report:1.0",
+  "title": "Hardware discovery report 1.0",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "primary_id",
+    "identity",
+    "collected_at",
+    "provenance"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "report_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "primary_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]{1,64}$"
+    },
+    "collected_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "identity": {
+      "type": "object",
+      "required": [
+        "serial",
+        "uuid",
+        "hostname",
+        "primary_mac",
+        "boot_mac",
+        "node_uuid"
+      ],
+      "properties": {
+        "serial": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 128
+        },
+        "uuid": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "hostname": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 253
+        },
+        "primary_mac": {
+          "$ref": "#/$defs/macOrNull"
+        },
+        "boot_mac": {
+          "$ref": "#/$defs/macOrNull"
+        },
+        "node_uuid": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "additionalProperties": true
+    },
+    "system": {
+      "type": "object",
+      "properties": {
+        "manufacturer": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "product": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sku": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "chassis_serial": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "baseboard_serial": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "boot_mode": {
+          "enum": [
+            "UEFI",
+            "Legacy",
+            null
+          ]
+        },
+        "architecture": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "cpu": {
+      "type": "object",
+      "properties": {
+        "count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "microcode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "memory": {
+      "type": "object",
+      "properties": {
+        "total_mb": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      },
+      "additionalProperties": true
+    },
+    "disks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "device"
+        ],
+        "properties": {
+          "device": {
+            "type": "string"
+          },
+          "by_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "by_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "vendor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "serial": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "wwn": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "transport": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "size_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "rotational": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "hctl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "physical_sector_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "ssd_life_remaining_pct": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 100
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "nics": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "mac"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "mac": {
+            "$ref": "#/$defs/macOrNull"
+          },
+          "speed_mbps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "state": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "driver": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pci_address": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "is_boot_interface": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "ipv4": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "bmc": {
+      "type": "object",
+      "properties": {
+        "address": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mac": {
+          "$ref": "#/$defs/macOrNull"
+        },
+        "source": {
+          "enum": [
+            "ipmi-inband",
+            "redfish",
+            "manual",
+            null
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "network": {
+      "type": "object",
+      "properties": {
+        "current_ip": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "boot_interface": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lldp_neighbors": {
+          "type": [
+            "object",
+            "array",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "boot": {
+      "type": "object",
+      "properties": {
+        "boot_sequence": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "active_boot_target": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "discovery": {
+      "type": "object",
+      "properties": {
+        "wipe_mode": {
+          "enum": [
+            "none",
+            "strong",
+            null
+          ]
+        },
+        "chain_mode": {
+          "enum": [
+            "yes",
+            "no",
+            null
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "provenance": {
+      "type": "object",
+      "required": [
+        "collector_version",
+        "discovery_mode",
+        "source"
+      ],
+      "properties": {
+        "collector_version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "discovery_mode": {
+          "enum": [
+            "ipa-pxe",
+            "virtual-media",
+            "inband",
+            "manual",
+            "legacy"
+          ]
+        },
+        "source": {
+          "type": "string"
+        },
+        "producer": {
+          "enum": [
+            "ocp-airgap",
+            "build-the-builder",
+            "unknown"
+          ]
+        },
+        "normalized_from": {
+          "enum": [
+            "legacy",
+            null
+          ]
+        }
+      },
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": true,
+  "$defs": {
+    "macOrNull": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^([0-9a-f]{2}:){5}[0-9a-f]{2}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  }
+}
