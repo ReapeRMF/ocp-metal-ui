@@ -660,7 +660,8 @@ def prepare_log_updates(workspace, progress, statuses):
         if not isinstance(request_id, str) or not REQUEST_ID.fullmatch(request_id):
             continue
         entry = progress.get(request_id) or {}
-        start = int(entry.get("bytes", 0) or 0)
+        prepared_from = int(entry.get("bytes", 0) or 0)
+        start = prepared_from
         path = _redacted_log_path(workspace, request_id)
         try:
             if path.is_symlink() or not path.is_file():
@@ -688,6 +689,9 @@ def prepare_log_updates(workspace, progress, statuses):
         if consumed == 0 and not reset:
             continue
         updates[request_id] = {
+            # Stored "bytes" this update was prepared from. apply re-checks it
+            # under the DB lock so concurrent polls never store bytes twice.
+            "prepared_from": prepared_from,
             "reset": reset,
             "chunks_text": redacted,
             "bytes": start + consumed,
@@ -777,6 +781,11 @@ def _store_log_update(connection, request_id, update):
     if not connection._connection.execute(
         "SELECT 1 FROM job_runs WHERE request_id = %s", (request_id,)
     ).fetchone():
+        return
+    progress = load_log_progress(connection)
+    stored = int((progress.get(request_id) or {}).get("bytes", 0) or 0)
+    if "prepared_from" in update and stored != update["prepared_from"]:
+        # Another request already ingested these bytes (or reset this log).
         return
     if update["reset"]:
         connection._connection.execute(

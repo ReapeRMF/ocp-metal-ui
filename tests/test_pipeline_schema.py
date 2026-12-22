@@ -707,6 +707,79 @@ class PipelineApiTests(unittest.TestCase):
         if discovery_schema.jsonschema_available():
             self.assertTrue(discovery_schema.validate_jsonschema(report))
 
+    def _parallel_jobs_get(self, threads, path="/api/v1/jobs"):
+        import threading as th
+
+        barrier = th.Barrier(threads)
+        results = []
+
+        def poll():
+            barrier.wait()
+            results.append(self.request("GET", path)[0])
+
+        workers = [th.Thread(target=poll) for _ in range(threads)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join(60)
+        return results
+
+    def test_parallel_jobs_polls_never_duplicate_log_chunks(self):
+        for threads in (2, 4, 8):
+            with self.subTest(threads=threads):
+                rid = "req-race-%04d" % threads
+                self.write_status(rid, state="running", started_at="2099-01-01T00:00:00Z")
+                logs = server.ANSIBLE_WORKING_DIR / "ocp-install-runner" / "logs"
+                logs.mkdir(parents=True, exist_ok=True)
+                lines = ["race %04d line %05d\n" % (threads, i) for i in range(6000)]
+                (logs / f"{rid}.redacted.log").write_text("".join(lines))
+                results = self._parallel_jobs_get(threads)
+                self.assertEqual(results, [200] * threads)
+                _, log = self.request("GET", f"/api/v1/jobs/{rid}/log")
+                stored = "".join(c["content"] for c in log["chunks"]).splitlines()
+                self.assertEqual(len(stored), len(lines))
+                self.assertEqual(stored, [line.rstrip("\n") for line in lines])
+                seqs = [c["seq"] for c in log["chunks"]]
+                self.assertEqual(seqs, list(range(len(seqs))))
+
+    def test_parallel_polls_while_log_grows_store_each_line_once(self):
+        import threading as th
+
+        rid = "req-grow-0001"
+        self.write_status(rid, state="running", started_at="2099-01-01T00:00:00Z")
+        logs = server.ANSIBLE_WORKING_DIR / "ocp-install-runner" / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        path = logs / f"{rid}.redacted.log"
+        path.write_text("")
+        stop = th.Event()
+        errors = []
+
+        def poller():
+            while not stop.is_set():
+                try:
+                    if self.request("GET", "/api/v1/jobs")[0] != 200:
+                        errors.append("status")
+                except Exception as error:  # noqa: BLE001
+                    errors.append(repr(error))
+
+        pollers = [th.Thread(target=poller) for _ in range(3)]
+        for p in pollers:
+            p.start()
+        expected = []
+        for i in range(40):
+            line = "grow line %03d\n" % i
+            with open(path, "a") as handle:
+                handle.write(line)
+            expected.append(line.rstrip("\n"))
+        stop.set()
+        for p in pollers:
+            p.join(60)
+        self.request("GET", "/api/v1/jobs")
+        _, log = self.request("GET", f"/api/v1/jobs/{rid}/log")
+        stored = "".join(c["content"] for c in log["chunks"]).splitlines()
+        self.assertEqual(errors, [])
+        self.assertEqual(stored, expected)
+
 
 if __name__ == "__main__":
     unittest.main()
