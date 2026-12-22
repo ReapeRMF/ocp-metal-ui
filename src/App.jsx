@@ -22,7 +22,8 @@ import {
   Masthead,
   MastheadMain,
   MastheadBrand,
-  TextArea
+  TextArea,
+  Label
 } from '@patternfly/react-core';
 
 // 2. Structural design system icons
@@ -1361,8 +1362,9 @@ function RedfishManagementStep({
         <div className="workflow-page-header">
           <div>
             <span className="workflow-eyebrow">OUT-OF-BAND DISCOVERY</span>
-            <Title headingLevel="h1" size="2xl">BMC / iLO Profiles</Title>
+            <Title headingLevel="h1" size="2xl">BMC / iLO Profiles <span className="optional-badge">Optional</span></Title>
             <p>Retrieve server inventory securely when PXE or IPA discovery is unavailable.</p>
+            <p className="optional-helper">Optional — not required when iLO/iDRAC BMCs are unavailable. Hosts without BMC details install via PXE/iPXE or manual USB boot.</p>
           </div>
           <Button variant="secondary" onClick={onAddEndpoint} icon={<AddCircleOIcon />}>Add BMC profile</Button>
         </div>
@@ -1559,7 +1561,7 @@ function DiscoveredNodesPage({ nodes, assignments, onAssignmentChange, inventory
                     <tr key={node.uuid}>
                       <td>
                         <strong>{node.serial_number || 'Serial unavailable'}</strong>
-                        {node.source === 'redfish' && <div>{node.bmc_address || 'BMC address unavailable'}</div>}
+                        {node.bmc_address?.trim() ? <div>{node.bmc_address}</div> : <div><NoBmcBadge /></div>}
                         <small style={{ color: '#6a6e73' }}>{node.source === 'redfish' ? 'Redfish' : 'IPA'} · UUID {node.uuid}</small>
                       </td>
                       <td className="assignment-cell">
@@ -1894,6 +1896,42 @@ function InventoryStep({ nodes, configs, onChangeField, onBondToggle, onReview, 
   );
 }
 
+function NoBmcBadge() {
+  return (
+    <Label isCompact color="blue" title="No BMC address. This host is booted by PXE/iPXE or from a USB drive; no iLO/iDRAC is needed.">
+      Manual / PXE (no BMC)
+    </Label>
+  );
+}
+
+// Read-only help. No API calls, no secrets, no site values.
+function BootMediaPanel() {
+  return (
+    <Card isPlain className="openshift-node-card boot-media-panel" aria-labelledby="boot-media-title">
+      <CardHeader>
+        <Title headingLevel="h2" size="lg" id="boot-media-title">Boot Media / No-iLO Install</Title>
+      </CardHeader>
+      <CardBody>
+        <p>A working iLO or iDRAC is not needed to install. BMC details are optional. Nothing here changes the cluster; it only explains how to boot nodes by hand.</p>
+        <details className="boot-media-details">
+        <summary>Show boot options (PXE or USB)</summary>
+        <div className="boot-media-options">
+          <div>
+            <strong>Option A — PXE / iPXE network boot</strong>
+            <p><em>Planned — needs a newer bastion build.</em> PXE/iPXE installer boot needs a bastion build that supports <code>ocp_cluster_agent_iso_pxe_enabled: true</code> (staged in <code>build-the-builder</code> <code>staging</code>; not in older bastion builds). With such a build, power on each node and choose network (PXE) boot from its boot menu (often F12). Otherwise use Option B.</p>
+          </div>
+          <div>
+            <strong>Option B — Manual USB boot</strong>
+            <p>Copy <code>agent.x86_64.iso</code> from the bastion to a USB drive (for example with <code>scp</code>), or download it from the bastion's HTTP ISO URL when <code>ocp_cluster_agent_iso_publish_enabled: true</code> is set (for example <code>http://192.0.2.10/pub/ocp-agent/agent.x86_64.iso</code> or <code>http://bastion.example.internal/pub/ocp-agent/agent.x86_64.iso</code>, served from <code>/var/www/html/pub/ocp-agent</code>). Only clients in <code>ocp_cluster_agent_iso_publish_allowed_networks</code> can download it. Write it to the USB drive and boot each node from it.</p>
+          </div>
+        </div>
+        </details>
+        <p className="optional-helper">Start the rendezvous node first, then the others. The install continues on its own once all nodes have booted.</p>
+      </CardBody>
+    </Card>
+  );
+}
+
 function InventoryReviewPage({ nodes, configs, machineNetworkCidr, outputDirectory, status, error, isRefreshing, onRefresh, onBack, onConfirm, configPreview, onViewYaml, ocpInstallEnabled, httpsEnabled }) {
   const discoveredNodes = nodes.filter((node) => !node.is_placeholder);
   const unnamedNodes = nodes.filter((node) => !configs[node.uuid]?.ansibleHost?.trim());
@@ -1964,9 +2002,7 @@ function InventoryReviewPage({ nodes, configs, machineNetworkCidr, outputDirecto
                         <div><strong>VLAN</strong><br />{vlan}</div>
                       )}
                       <div><strong>Serial number</strong><br />{node.serial_number || (node.is_placeholder ? 'Awaiting discovery' : 'Not reported')}</div>
-                      {node.source === 'redfish' && (
-                        <div><strong>BMC address</strong><br />{node.bmc_address || 'Not reported'}</div>
-                      )}
+                      <div><strong>BMC address</strong><br />{node.bmc_address?.trim() ? node.bmc_address : <NoBmcBadge />}</div>
                       <div><strong>Status</strong><br />{statusText}</div>
                     </div>
                   );
@@ -2000,6 +2036,7 @@ function InventoryReviewPage({ nodes, configs, machineNetworkCidr, outputDirecto
           </Button>
         </div>
         {configPreview?.error && <p role="alert" className="yaml-review-error">{configPreview.error}</p>}
+        <BootMediaPanel />
         {ocpInstallEnabled && (
           <InstallClusterPanel
             httpsEnabled={httpsEnabled}

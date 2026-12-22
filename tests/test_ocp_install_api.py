@@ -21,7 +21,8 @@ class FakeTLSConnection:
     pass
 
 
-class OcpInstallApiTests(unittest.TestCase):
+class _OcpInstallApiBase(unittest.TestCase):
+    """Shared setup and helpers. No test_* methods here."""
     setUp = test_server.ApiTests.setUp
     tearDown = test_server.ApiTests.tearDown
     request = test_server.ApiTests.request
@@ -104,6 +105,8 @@ class OcpInstallApiTests(unittest.TestCase):
         self.assertEqual(status, 200, body)
         return json.loads(body)
 
+
+class OcpInstallApiTests(_OcpInstallApiBase):
     def test_off_by_default_hides_and_refuses(self):
         self.assertFalse(server.ocp_install.enabled({}))
         self.enable(False)
@@ -271,6 +274,28 @@ class OcpInstallApiTests(unittest.TestCase):
         status, body = self.tls_call("request_ocp_install")
         self.assertEqual(status, 409)
         self.assertIn("Generate the Ansible files first", body["error"])
+
+
+class NoBmcInstallTests(_OcpInstallApiBase):
+    """Hosts with no BMC address and no BMC profiles generate and install."""
+
+    def test_generate_and_install_with_no_bmc(self):
+        self.enable()
+        generated = self.generate()
+        self.assertTrue(generated["ocpInstallReady"], generated)
+        status, body, _ = self.request("GET", "/api/v1/nodes")
+        self.assertEqual(status, 200, body)
+        nodes = json.loads(body)
+        self.assertTrue(nodes)
+        for node in nodes:
+            self.assertFalse(node.get("bmc_address"))
+        output_root = server.ANSIBLE_WORKING_DIR / "ocp-metal-ui"
+        self.assertNotIn("bmc_address", (output_root / "inventory.yml").read_text())
+        agent = (server.ANSIBLE_WORKING_DIR / "cluster-install" / "agent-config.yaml").read_text()
+        self.assertNotIn("bmc", agent.lower())
+        status, body = self.tls_call("request_ocp_install")
+        self.assertEqual(status, 202, body)
+        self.assertEqual(body["status"]["state"], "waiting")
 
 
 if __name__ == "__main__":
