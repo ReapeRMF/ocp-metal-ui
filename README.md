@@ -29,6 +29,8 @@ cd ocp-metal-ui
 
 Read the short introduction above, then [Data flow](#data-flow). In short: servers report their hardware to this UI, an operator reviews the hardware and picks disks and networks, and the UI writes Ansible inventory files for the cluster install. The UI never runs Ansible or the OpenShift install itself.
 
+**BMC/iLO credentials are optional. Both install paths are supported.** With working iLO/iDRAC BMCs, the install can boot the servers through Redfish virtual media. With no working iLO, leave the BMC fields blank and boot the servers through PXE/iPXE or from a USB stick written from the agent ISO (`agent.x86_64.iso`). The beginner [Field Handbook](https://github.com/ReapeRMF/ocp-airgap/blob/main/docs/FIELD_HANDBOOK.md#no-working-ilo--idrac-manual--pxe-only-path) covers the no-iLO path step by step.
+
 ### Step 3: Check what you need
 
 - **To build the container image:** a Linux machine with internet access, Node.js 22, npm, and Podman or Docker. See [Build the image](#build-the-image).
