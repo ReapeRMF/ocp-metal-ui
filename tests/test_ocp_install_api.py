@@ -21,7 +21,8 @@ class FakeTLSConnection:
     pass
 
 
-class OcpInstallApiTests(unittest.TestCase):
+class _OcpInstallApiBase(unittest.TestCase):
+    """Shared setup and helpers. No test_* methods here."""
     setUp = test_server.ApiTests.setUp
     tearDown = test_server.ApiTests.tearDown
     request = test_server.ApiTests.request
@@ -104,6 +105,8 @@ class OcpInstallApiTests(unittest.TestCase):
         self.assertEqual(status, 200, body)
         return json.loads(body)
 
+
+class OcpInstallApiTests(_OcpInstallApiBase):
     def test_off_by_default_hides_and_refuses(self):
         self.assertFalse(server.ocp_install.enabled({}))
         self.enable(False)
@@ -273,23 +276,8 @@ class OcpInstallApiTests(unittest.TestCase):
         self.assertIn("Generate the Ansible files first", body["error"])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
-class NoBmcInstallTests(unittest.TestCase):
+class NoBmcInstallTests(_OcpInstallApiBase):
     """Hosts with no BMC address and no BMC profiles generate and install."""
-
-    setUp = OcpInstallApiTests.setUp
-    tearDown = OcpInstallApiTests.tearDown
-    request = OcpInstallApiTests.request
-    report = OcpInstallApiTests.report
-    _vault_password = OcpInstallApiTests._vault_password
-    _post_inspection = OcpInstallApiTests._post_inspection
-    enable = OcpInstallApiTests.enable
-    tls_call = OcpInstallApiTests.tls_call
-    generate = OcpInstallApiTests.generate
-    GOOD_HEADERS = OcpInstallApiTests.GOOD_HEADERS
 
     def test_generate_and_install_with_no_bmc(self):
         self.enable()
@@ -308,3 +296,7 @@ class NoBmcInstallTests(unittest.TestCase):
         status, body = self.tls_call("request_ocp_install")
         self.assertEqual(status, 202, body)
         self.assertEqual(body["status"]["state"], "waiting")
+
+
+if __name__ == "__main__":
+    unittest.main()

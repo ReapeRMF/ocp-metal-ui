@@ -22,7 +22,8 @@ import {
   Masthead,
   MastheadMain,
   MastheadBrand,
-  TextArea
+  TextArea,
+  Label
 } from '@patternfly/react-core';
 
 // 2. Structural design system icons
@@ -1560,7 +1561,7 @@ function DiscoveredNodesPage({ nodes, assignments, onAssignmentChange, inventory
                     <tr key={node.uuid}>
                       <td>
                         <strong>{node.serial_number || 'Serial unavailable'}</strong>
-                        {node.bmc_address ? <div>{node.bmc_address}</div> : <div><NoBmcBadge /></div>}
+                        {node.bmc_address?.trim() ? <div>{node.bmc_address}</div> : <div><NoBmcBadge /></div>}
                         <small style={{ color: '#6a6e73' }}>{node.source === 'redfish' ? 'Redfish' : 'IPA'} · UUID {node.uuid}</small>
                       </td>
                       <td className="assignment-cell">
@@ -1897,9 +1898,9 @@ function InventoryStep({ nodes, configs, onChangeField, onBondToggle, onReview, 
 
 function NoBmcBadge() {
   return (
-    <span className="no-bmc-badge" title="No BMC address. This host is booted by PXE/iPXE or from a USB drive; no iLO/iDRAC is needed.">
+    <Label isCompact color="blue" title="No BMC address. This host is booted by PXE/iPXE or from a USB drive; no iLO/iDRAC is needed.">
       Manual / PXE (no BMC)
-    </span>
+    </Label>
   );
 }
 
@@ -1912,16 +1913,19 @@ function BootMediaPanel() {
       </CardHeader>
       <CardBody>
         <p>A working iLO or iDRAC is not needed to install. BMC details are optional. Nothing here changes the cluster; it only explains how to boot nodes by hand.</p>
+        <details className="boot-media-details">
+        <summary>Show boot options (PXE or USB)</summary>
         <div className="boot-media-options">
           <div>
             <strong>Option A — PXE / iPXE network boot</strong>
-            <p>When <code>ocp_cluster_agent_iso_pxe_enabled: true</code> is set on the bastion, power on each node and choose network (PXE) boot from its boot menu (often F12).</p>
+            <p><em>Planned — needs a newer bastion build.</em> PXE/iPXE installer boot needs a bastion build that supports <code>ocp_cluster_agent_iso_pxe_enabled: true</code> (staged in <code>build-the-builder</code> <code>staging</code>; not in older bastion builds). With such a build, power on each node and choose network (PXE) boot from its boot menu (often F12). Otherwise use Option B.</p>
           </div>
           <div>
             <strong>Option B — Manual USB boot</strong>
-            <p>Copy <code>agent.x86_64.iso</code> from the bastion to a USB drive (for example with <code>scp</code>), or download it from the bastion's HTTP ISO URL when <code>ocp_cluster_agent_iso_publish_enabled: true</code> is set (for example <code>http://192.0.2.10/agent.x86_64.iso</code> or <code>http://bastion.example.internal/agent.x86_64.iso</code>). Write it to the USB drive and boot each node from it.</p>
+            <p>Copy <code>agent.x86_64.iso</code> from the bastion to a USB drive (for example with <code>scp</code>), or download it from the bastion's HTTP ISO URL when <code>ocp_cluster_agent_iso_publish_enabled: true</code> is set (for example <code>http://192.0.2.10/pub/ocp-agent/agent.x86_64.iso</code> or <code>http://bastion.example.internal/pub/ocp-agent/agent.x86_64.iso</code>, served from <code>/var/www/html/pub/ocp-agent</code>). Only clients in <code>ocp_cluster_agent_iso_publish_allowed_networks</code> can download it. Write it to the USB drive and boot each node from it.</p>
           </div>
         </div>
+        </details>
         <p className="optional-helper">Start the rendezvous node first, then the others. The install continues on its own once all nodes have booted.</p>
       </CardBody>
     </Card>
@@ -1998,7 +2002,7 @@ function InventoryReviewPage({ nodes, configs, machineNetworkCidr, outputDirecto
                         <div><strong>VLAN</strong><br />{vlan}</div>
                       )}
                       <div><strong>Serial number</strong><br />{node.serial_number || (node.is_placeholder ? 'Awaiting discovery' : 'Not reported')}</div>
-                      <div><strong>BMC address</strong><br />{node.bmc_address || <NoBmcBadge />}</div>
+                      <div><strong>BMC address</strong><br />{node.bmc_address?.trim() ? node.bmc_address : <NoBmcBadge />}</div>
                       <div><strong>Status</strong><br />{statusText}</div>
                     </div>
                   );

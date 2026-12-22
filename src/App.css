@@ -904,8 +904,7 @@ div[style*="marginTop: 'auto'"] {
   }
 }
 
-.optional-badge,
-.no-bmc-badge {
+.optional-badge {
   display: inline-block;
   margin-left: 0.5rem;
   padding: 0.1rem 0.5rem;
@@ -920,11 +919,10 @@ div[style*="marginTop: 'auto'"] {
   color: #004080;
 }
 
-.no-bmc-badge {
-  margin-left: 0;
-  background: #f3faf2;
-  color: #1e4f18;
-  border: 1px solid #92d400;
+.boot-media-details > summary {
+  cursor: pointer;
+  font-weight: 600;
+  margin-top: 0.5rem;
 }
 
 .optional-helper {
