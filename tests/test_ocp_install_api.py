@@ -275,3 +275,36 @@ class OcpInstallApiTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NoBmcInstallTests(unittest.TestCase):
+    """Hosts with no BMC address and no BMC profiles generate and install."""
+
+    setUp = OcpInstallApiTests.setUp
+    tearDown = OcpInstallApiTests.tearDown
+    request = OcpInstallApiTests.request
+    report = OcpInstallApiTests.report
+    _vault_password = OcpInstallApiTests._vault_password
+    _post_inspection = OcpInstallApiTests._post_inspection
+    enable = OcpInstallApiTests.enable
+    tls_call = OcpInstallApiTests.tls_call
+    generate = OcpInstallApiTests.generate
+    GOOD_HEADERS = OcpInstallApiTests.GOOD_HEADERS
+
+    def test_generate_and_install_with_no_bmc(self):
+        self.enable()
+        generated = self.generate()
+        self.assertTrue(generated["ocpInstallReady"], generated)
+        status, body, _ = self.request("GET", "/api/v1/nodes")
+        self.assertEqual(status, 200, body)
+        nodes = json.loads(body)
+        self.assertTrue(nodes)
+        for node in nodes:
+            self.assertFalse(node.get("bmc_address"))
+        output_root = server.ANSIBLE_WORKING_DIR / "ocp-metal-ui"
+        self.assertNotIn("bmc_address", (output_root / "inventory.yml").read_text())
+        agent = (server.ANSIBLE_WORKING_DIR / "cluster-install" / "agent-config.yaml").read_text()
+        self.assertNotIn("bmc", agent.lower())
+        status, body = self.tls_call("request_ocp_install")
+        self.assertEqual(status, 202, body)
+        self.assertEqual(body["status"]["state"], "waiting")

@@ -903,3 +903,37 @@ div[style*="marginTop: 'auto'"] {
     gap: 6px;
   }
 }
+
+.optional-badge,
+.no-bmc-badge {
+  display: inline-block;
+  margin-left: 0.5rem;
+  padding: 0.1rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  vertical-align: middle;
+}
+
+.optional-badge {
+  background: #e7f1fa;
+  color: #004080;
+}
+
+.no-bmc-badge {
+  margin-left: 0;
+  background: #f3faf2;
+  color: #1e4f18;
+  border: 1px solid #92d400;
+}
+
+.optional-helper {
+  color: #4f5255;
+}
+
+.boot-media-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr));
+  gap: 1rem;
+  margin: 0.75rem 0;
+}
