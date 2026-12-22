@@ -4,6 +4,68 @@ Author: David Stratfor, assisted by AI.
 
 One container serves the PatternFly UI and its API. The operator reviews discovered hardware, sets disk and network choices, and writes Ansible files to a mounted workspace. The UI reads blueprint defaults, named hosts, and discovered hardware from PostgreSQL. It does not ship sample inventory. The node serial number is the hardware identifier that links a discovered system to its Ansible host.
 
+## New to Git or Linux? Start here
+
+You do not need to know Git, and you do not need to be a Linux expert, to get this project. Follow these steps in order. For a full walkthrough of the whole air-gapped pipeline, read the beginner [Field Handbook](https://github.com/ReapeRMF/ocp-airgap/blob/main/docs/FIELD_HANDBOOK.md) in `ocp-airgap`.
+
+### Step 1: Download the files
+
+**Without Git (easiest):**
+1. On this GitHub page, click the green **Code** button near the top right of the file list.
+2. Click **Download ZIP**.
+3. Unzip the file. On Linux, open a terminal in the folder where the ZIP was saved and run:
+   ```sh
+   unzip ocp-metal-ui-main.zip && cd ocp-metal-ui-main
+   ```
+   On Windows or macOS, double-click the ZIP to unzip it, then open a terminal in the new `ocp-metal-ui-main` folder.
+
+**With Git (optional):**
+```sh
+git clone https://github.com/ReapeRMF/ocp-metal-ui.git
+cd ocp-metal-ui
+```
+
+### Step 2: Read what this project does
+
+Read the short introduction above, then [Data flow](#data-flow). In short: servers report their hardware to this UI, an operator reviews the hardware and picks disks and networks, and the UI writes Ansible inventory files for the cluster install. The UI never runs Ansible or the OpenShift install itself.
+
+### Step 3: Check what you need
+
+- **To build the container image:** a Linux machine with internet access, Node.js 22, npm, and Podman or Docker. See [Build the image](#build-the-image).
+- **To run the UI:** a Linux host with Podman or Docker and a PostgreSQL container image. See [Deploy on the installed host](#deploy-on-the-installed-host) or [Deploy on this workstation](#deploy-on-this-workstation).
+- **Secrets:** this repository contains an encrypted `pull-secret.vault` file. Its vault password is not in this repository; you supply your own when you deploy. Never commit a vault password or a plaintext pull secret.
+
+### Step 4: Build and run
+
+On the connected build machine, from the project folder:
+
+```sh
+npm ci
+./airgap-build-bundle.sh
+```
+
+Copy the resulting `ocp-metal-ui-engine-bundle.tar` and `airgap-deploy-bundle.sh` to the host that will run the UI, then start it there:
+
+```sh
+./airgap-deploy-bundle.sh                                         # on the installed host (port 3003)
+BIND_ADDRESS=127.0.0.1 HOST_PORT=18080 ./airgap-deploy-bundle.sh   # on this workstation (port 18080)
+```
+
+Then open the UI over HTTPS (see [HTTPS](#https)) and, if you want, run the [smoke test](#smoke-test). Developers can also run the UI without a container; see [Local development](#local-development).
+
+---
+
+## How these repos fit together
+
+| Repository | What it does |
+| --- | --- |
+| [ReapeRMF/ocp-airgap](https://github.com/ReapeRMF/ocp-airgap) | PXE discovery, hardware collector, preflight/status (`reapermf.ocp_discovery` Ansible collection) and the beginner Field Handbook (`docs/FIELD_HANDBOOK.md`) |
+| [ReapeRMF/ocp-metal-ui](https://github.com/ReapeRMF/ocp-metal-ui) | **This repo:** Web UI and PostgreSQL single source of truth for discovered hardware and install jobs |
+| [ReapeRMF/ocp-bastion-bootc](https://github.com/ReapeRMF/ocp-bastion-bootc) | Image Mode (`bootc`) + Podman Quadlets air-gapped bastion prototype |
+| [ReapeRMF/ocp-virtual-metal-lab](https://github.com/ReapeRMF/ocp-virtual-metal-lab) | Virtual Bare-Metal Lab-in-a-Box (QEMU/KVM + `sushy-tools` Redfish + isolated PXE bridge) for testing without physical servers |
+
+---
+
 ## Ports
 
 | Where | Address | Port |
