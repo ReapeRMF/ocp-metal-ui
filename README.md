@@ -97,6 +97,8 @@ BIND_ADDRESS=127.0.0.1 HOST_PORT=18080 ./airgap-deploy-bundle.sh
 
 The home page links to the cluster blueprint and to BMC profiles. Blueprint, inventory, and review are separate URLs. Browser Back and Forward move among those pages.
 
+The UI uses a 60-30-10 palette: canvas `#f5f5f5`, cards `#ffffff`, navigation `#1f1f1f`–`#292929`, and accent `#c9190b` for primary actions, the active nav indicator, and the focus ring. Typography, spacing, touch targets, and breakpoints in `src/App.css` use `rem` and `em` (`2.75rem` touch targets, `64em` tablet layout, `68.75em` discovered-node cards).
+
 ## Inspection reports
 
 The body matches an Ironic inspection report: a JSON object with an `inventory` object and a node `uuid`. The UUID may be in the URL instead. `bmc_address` is optional.
