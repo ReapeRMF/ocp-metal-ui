@@ -22,11 +22,14 @@ import {
   Masthead,
   MastheadMain,
   MastheadBrand,
-  TextArea
+  TextArea,
+  ExpandableSection,
+  Popover,
+  Label
 } from '@patternfly/react-core';
 
 // 2. Structural design system icons
-import { CheckCircleIcon, InfrastructureIcon, NetworkIcon, ClusterIcon, AddCircleOIcon, TrashIcon, AutomationIcon, KeyIcon, RedhatIcon } from '@patternfly/react-icons';
+import { CheckCircleIcon, InfrastructureIcon, NetworkIcon, ClusterIcon, AddCircleOIcon, TrashIcon, AutomationIcon, KeyIcon, RedhatIcon, HelpIcon } from '@patternfly/react-icons';
 import { highlightYamlTokens } from './highlightYaml.js';
 
 // Core stylesheets required for official compilation layout rules
@@ -35,6 +38,9 @@ import '@patternfly/react-styles/css/components/Wizard/wizard.css';
 import '@patternfly/react-styles/css/components/Card/card.css';
 import '@patternfly/react-styles/css/components/Page/page.css';
 import '@patternfly/react-styles/css/components/Masthead/masthead.css';
+import '@patternfly/react-styles/css/components/ExpandableSection/expandable-section.css';
+import '@patternfly/react-styles/css/components/Popover/popover.css';
+import '@patternfly/react-styles/css/components/Label/label.css';
 
 const NODE_ROLES = ['master', 'worker', 'storage'];
 const ROLE_LABELS = { master: 'Master', worker: 'Worker', storage: 'Storage' };
@@ -116,16 +122,81 @@ function NicLinkIndicator({ status }) {
       title={`Link ${status}`}
       style={{
         display: 'inline-block',
-        width: '10px',
-        height: '10px',
+        width: '0.625rem',
+        height: '0.625rem',
         flexShrink: 0,
         backgroundColor: color,
-        borderRadius: '2px',
-        marginRight: '8px',
+        borderRadius: '0.125rem',
+        marginRight: '0.5rem',
         verticalAlign: 'middle'
       }}
     />
   );
+}
+
+function FieldHelp({ header, body }) {
+  return (
+    <Popover
+      aria-label={header}
+      headerContent={header}
+      bodyContent={body}
+      triggerAction="click"
+    >
+      <Button
+        variant="plain"
+        className="field-help-button"
+        aria-label={`Help: ${header}`}
+        icon={<HelpIcon />}
+      />
+    </Popover>
+  );
+}
+
+function CardTitle({ children, helpHeader, helpBody }) {
+  return (
+    <div className="card-title-row">
+      <Title headingLevel="h2" size="lg">{children}</Title>
+      {helpHeader ? <FieldHelp header={helpHeader} body={helpBody} /> : null}
+    </div>
+  );
+}
+
+function CopyButton({ text, label = 'Copy' }) {
+  const [copied, setCopied] = useState(false);
+
+  const copyText = async () => {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2000);
+    } catch {
+      setCopied(false);
+    }
+  };
+
+  return (
+    <span className="copy-row">
+      <Button variant="secondary" onClick={copyText} isDisabled={!text}>
+        {copied ? 'Copied' : label}
+      </Button>
+      {copied ? <span className="copy-feedback" role="status">Copied</span> : null}
+    </span>
+  );
+}
+
+function hardwareSummary(inventory = {}) {
+  const cores = inventory.cpus?.count || 0;
+  const memoryGb = Math.round((inventory.memory?.total || 0) / 1073741824);
+  const disks = (inventory.disks || []).length;
+  const nics = (inventory.interfaces || []).length;
+  return `${cores} cores · ${memoryGb} GB · ${disks} disks · ${nics} NICs`;
+}
+
+function hashParts(hash = window.location.hash) {
+  const raw = hash.replace(/^#\/?/, '');
+  const [path, query = ''] = raw.split('?');
+  return { path, params: new URLSearchParams(query) };
 }
 
 function normalizeNode(node) {
@@ -173,14 +244,17 @@ function defaultAnsibleHost(node) {
 }
 
 function routeFromHash(hash = window.location.hash) {
-  const route = hash.replace(/^#\/?/, '').split('/');
+  const { path, params } = hashParts(hash);
+  const route = path.split('/');
   if (route[0] === 'pxe' || route[0] === 'redfish') {
     return {
       type: 'wizard',
       strategy: route[0],
       stage: ['blueprint', 'bmc', 'inventory', 'discovered', 'review'].includes(route[1])
         ? route[1]
-        : 'blueprint'
+        : 'blueprint',
+      focus: params.get('focus') || '',
+      node: params.get('node') || ''
     };
   }
   return { type: 'landing' };
@@ -191,7 +265,12 @@ function routeKey(route) {
 }
 
 function routeHash(route) {
-  return route.type === 'landing' ? '#/' : `#/${route.strategy}/${route.stage}`;
+  if (route.type === 'landing') return '#/';
+  const params = new URLSearchParams();
+  if (route.focus) params.set('focus', route.focus);
+  if (route.node) params.set('node', route.node);
+  const query = params.toString();
+  return `#/${route.strategy}/${route.stage}${query ? `?${query}` : ''}`;
 }
 
 const DEFAULT_BLUEPRINT = {
@@ -255,6 +334,15 @@ export default function App() {
     setPage(nextPage);
   };
 
+  const navigateToStage = (stage, extras = {}) => {
+    navigateToPage({
+      type: 'wizard',
+      strategy: page.strategy || 'pxe',
+      stage,
+      ...extras
+    });
+  };
+
   useEffect(() => {
     const currentPage = routeFromHash();
     window.history.replaceState(
@@ -271,6 +359,19 @@ export default function App() {
     };
   }, []);
 
+  useEffect(() => {
+    if (page.type !== 'wizard') return undefined;
+    const targetId = page.focus || (page.node ? `discovered-node-${page.node}` : '');
+    if (!targetId) return undefined;
+    const timer = window.setTimeout(() => {
+      const target = document.getElementById(targetId);
+      if (!target) return;
+      target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      if (typeof target.focus === 'function') target.focus({ preventScroll: true });
+    }, 50);
+    return () => window.clearTimeout(timer);
+  }, [page]);
+
   const openNodeReview = () => {
     navigateToPage({ type: 'wizard', strategy: page.strategy, stage: 'review' });
   };
@@ -285,7 +386,7 @@ export default function App() {
 
   const commitConfiguration = async () => {
     setInventoryError('');
-    setInventoryStatus('Saving configuration to SQLite...');
+    setInventoryStatus('Saving configuration...');
     setIsSavingConfiguration(true);
     try {
       const response = await fetch('/api/v1/configuration', {
@@ -295,7 +396,7 @@ export default function App() {
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || `Configuration could not be saved (HTTP ${response.status}).`);
-      setInventoryStatus(`Configuration saved to SQLite for ${result.savedNodes} node${result.savedNodes === 1 ? '' : 's'}.`);
+      setInventoryStatus(`Configuration saved for ${result.savedNodes} node${result.savedNodes === 1 ? '' : 's'}.`);
     } catch (error) {
       setInventoryError(error.message);
       setInventoryStatus('Configuration save failed');
@@ -341,7 +442,7 @@ export default function App() {
   const refreshInventory = async () => {
     setIsRefreshingInventory(true);
     setInventoryError('');
-    setInventoryStatus('Refreshing inventory from SQLite...');
+    setInventoryStatus('Refreshing inventory...');
     try {
       const loadedNodes = await loadInventory();
       const discoveredCount = loadedNodes.filter((node) => !node.is_placeholder).length;
@@ -379,7 +480,7 @@ export default function App() {
           setInventoryError('');
           setInventoryStatus(
             loadedNodes.length
-              ? `${loadedNodes.length} node${loadedNodes.length === 1 ? '' : 's'} loaded from SQLite`
+              ? `${loadedNodes.length} node${loadedNodes.length === 1 ? '' : 's'} loaded`
               : 'Inventory is empty; add named nodes or wait for IPA reports'
           );
         }
@@ -397,7 +498,7 @@ export default function App() {
           setInventoryError('');
           setInventoryStatus(
             loadedNodes.length
-              ? `${loadedNodes.length} node${loadedNodes.length === 1 ? '' : 's'} loaded from SQLite`
+              ? `${loadedNodes.length} node${loadedNodes.length === 1 ? '' : 's'} loaded`
               : 'Inventory is empty; add named nodes or wait for IPA reports'
           );
         }
@@ -439,7 +540,10 @@ export default function App() {
   };
 
   const handleRemoveRedfishEndpoint = (id) => {
-    setRedfishEndpoints((current) => current.filter((endpoint) => endpoint.id !== id));
+    const endpoint = redfishEndpoints.find((item) => item.id === id);
+    const profileName = endpoint?.name?.trim() || 'this BMC profile';
+    if (!globalThis.confirm(`Remove BMC profile "${profileName}"?`)) return;
+    setRedfishEndpoints((current) => current.filter((item) => item.id !== id));
   };
 
   const saveRedfishEndpoints = async () => {
@@ -613,9 +717,9 @@ export default function App() {
     }
   };
   const header = (
-    <Masthead backgroundColor="dark" style={{ borderBottom: '2px solid #ee0000' }}>
+    <Masthead backgroundColor="dark">
       <MastheadMain>
-        <MastheadBrand style={{ color: '#ffffff', display: 'flex', alignItems: 'center', gap: '10px', textDecoration: 'none' }}>
+        <MastheadBrand style={{ color: '#ffffff', display: 'flex', alignItems: 'center', gap: '0.625rem', textDecoration: 'none' }}>
           <RedhatIcon style={{ color: '#ffffff', fontSize: '1.6rem' }} />
           <span style={{ color: '#d2d2d2', fontWeight: '300' }}>OpenShift Bare-Metal Builder</span>
         </MastheadBrand>
@@ -626,7 +730,7 @@ export default function App() {
   return (
     <>
     <Page header={header} sidebar={null} className="openshift-builder-wizard" style={{ height: '100vh' }}>
-      <div style={{ height: 'calc(100vh - 70px)', display: 'flex', flexDirection: 'column' }}>
+      <div style={{ height: 'calc(100vh - 4.375rem)', display: 'flex', flexDirection: 'column' }}>
         {page.type === 'landing' && (
           <StrategyLandingScreen
             onStart={() => navigateToPage({ type: 'wizard', strategy: 'pxe', stage: 'blueprint' })}
@@ -712,6 +816,9 @@ export default function App() {
                   onViewYaml={setYamlView}
                   ocpInstallEnabled={ocpInstallEnabled}
                   httpsEnabled={httpsEnabled}
+                  onGoToDiscovered={(nodeUuid) => navigateToStage('discovered', nodeUuid ? { node: nodeUuid } : {})}
+                  onGoToBlueprint={() => navigateToStage('blueprint', { focus: 'ansible-output-directory' })}
+                  onGoToInventory={(nodeUuid) => navigateToStage('inventory', nodeUuid ? { focus: `inventory-node-${nodeUuid}` } : {})}
                 />
               )}
               {page.stage === 'discovered' && (
@@ -743,6 +850,7 @@ export default function App() {
                   isSavingConfiguration={isSavingConfiguration}
                   status={inventoryStatus}
                   error={inventoryError}
+                  onGoToDiscovered={() => navigateToStage('discovered')}
                 />
               )}
             </section>
@@ -783,7 +891,7 @@ function WorkflowSidebar({ activeStage, onNavigate }) {
       <strong className="workflow-sidebar-heading">
         Workflow
       </strong>
-      <nav aria-label="Workflow pages" style={{ display: 'grid', gap: '4px' }}>
+      <nav aria-label="Workflow pages" style={{ display: 'grid', gap: '0.25rem' }}>
         {sections.map(({ stage, label }) => {
           const isActive = activeStage === stage;
           return (
@@ -1078,12 +1186,24 @@ function InstallSecrets({ outputDirectory, httpsEnabled }) {
     }
   };
 
+  const pullSecretReady = Boolean(status.pullSecretReady);
+  const sshReady = Boolean(status.sshPublicKey);
+
   return (
     <div className="install-secrets">
-      <FormGroup label="Cluster pull secret" fieldId="bp-pull-secret">
+      <FormGroup
+        label="Cluster pull secret"
+        fieldId="bp-pull-secret"
+        labelHelp={<FieldHelp header="Cluster pull secret" body="The OpenShift installer uses this JSON file to download cluster images. Paste the contents or choose the pull-secret.json file from your Red Hat account." />}
+      >
+        <div className="secret-status-row">
+          <Label status={pullSecretReady ? 'success' : 'warning'}>
+            {pullSecretReady ? 'Ready' : 'Missing'}
+          </Label>
+        </div>
         <TextArea
           id="bp-pull-secret"
-          style={{ resize: 'vertical', minHeight: '80px', fontFamily: 'monospace', fontSize: '0.85rem' }}
+          style={{ resize: 'vertical', minHeight: '5rem', fontFamily: 'monospace', fontSize: '0.85rem' }}
           value={pullSecretText}
           onChange={(_event, value) => setPullSecretText(value)}
           placeholder='{"auths":{"registry.example.com":{"auth":"..."}}}'
@@ -1105,7 +1225,15 @@ function InstallSecrets({ outputDirectory, httpsEnabled }) {
             accept="application/json,.json"
             aria-label="Choose pull-secret.json"
             onChange={onPullSecretFile}
+            hidden
           />
+          <Button
+            className="file-upload-trigger"
+            variant="secondary"
+            onClick={() => fileInputRef.current?.click()}
+          >
+            Choose pull-secret.json
+          </Button>
           <Button id="bp-pull-secret-save" variant="secondary" onClick={savePullSecret} isDisabled={!canSave}>
             Save pull secret
           </Button>
@@ -1125,7 +1253,16 @@ function InstallSecrets({ outputDirectory, httpsEnabled }) {
           </HelperTextItem>
         </HelperText>
       </FormGroup>
-      <FormGroup label="SSH key for the cluster nodes" fieldId="bp-ssh-public-key">
+      <FormGroup
+        label="SSH key for the cluster nodes"
+        fieldId="bp-ssh-public-key"
+        labelHelp={<FieldHelp header="SSH key" body="The installer places this public key on every node so you can log in after the cluster is installed. Keep the private key somewhere safe." />}
+      >
+        <div className="secret-status-row">
+          <Label status={sshReady ? 'success' : 'warning'}>
+            {sshReady ? 'Ready' : 'Missing'}
+          </Label>
+        </div>
         <HelperText>
           <HelperTextItem>
             Create a key if you do not already have one. You can also paste a public key. The install uses the public key. Download the private key and keep it somewhere else.
@@ -1157,7 +1294,7 @@ function InstallSecrets({ outputDirectory, httpsEnabled }) {
         )}
         <TextArea
           id="bp-ssh-public-key"
-          style={{ resize: 'vertical', minHeight: '60px', fontFamily: 'monospace', fontSize: '0.85rem' }}
+          style={{ resize: 'vertical', minHeight: '3.75rem', fontFamily: 'monospace', fontSize: '0.85rem' }}
           value={publicKeyText}
           onChange={(_event, value) => setPublicKeyText(value)}
           placeholder="ssh-ed25519 AAAA... comment"
@@ -1185,6 +1322,8 @@ function InstallSecrets({ outputDirectory, httpsEnabled }) {
 }
 
 function BlueprintStep({ blueprint, onChangeField, onChangeListField, onAddRegistry, onRegistryChange, onRemoveRegistry, outputDirectory, onOutputDirectoryChange, ansibleWorkingDir, httpsEnabled }) {
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+
   return (
     <PageSection variant="default" className="workflow-page">
       <div className="workflow-page-content">
@@ -1192,21 +1331,24 @@ function BlueprintStep({ blueprint, onChangeField, onChangeListField, onAddRegis
         <div className="workflow-page-header">
           <div>
             <span className="workflow-eyebrow">CLUSTER FOUNDATION</span>
-            <Title headingLevel="h1" size="2xl" className="pf-v6-u-mb-xs"><ClusterIcon className="pf-v6-u-mr-sm" style={{ color: '#ee0000' }} /> Global Cluster Blueprint</Title>
-            <p>Set the shared identity, topology, registry, and trust settings for this installation.</p>
+            <Title headingLevel="h1" size="2xl" className="pf-v6-u-mb-xs"><ClusterIcon className="pf-v6-u-mr-sm page-title-icon" /> Global Cluster Blueprint</Title>
+            <p>Set the shared identity, topology, network, and workspace settings for this installation.</p>
           </div>
         </div>
       </div>
-      <Gallery hasGutter minWidths={{ default: 'min(100%, 430px)' }}>
-        {/* Card A: Identity Info */}
+      <Gallery hasGutter minWidths={{ default: 'min(100%, 26.875rem)' }}>
         <GalleryItem>
           <Card isPlain className="openshift-node-card" style={{ height: '100%' }}>
-            <CardHeader><Title headingLevel="h2" size="lg">Identity & Topology</Title></CardHeader>
+            <CardHeader>
+              <CardTitle helpHeader="Identity and topology" helpBody="These names become the cluster DNS names. Compact uses three combined control-plane and worker nodes. Highly Available uses separate control-plane nodes. Single node uses one machine.">
+                Identity & Topology
+              </CardTitle>
+            </CardHeader>
             <CardBody>
               <FormGroup label="Cluster Name" isRequired fieldId="bp-cluster-name"><TextInput id="bp-cluster-name" value={blueprint.clusterName} onChange={(_e, val) => onChangeField('clusterName', val)} /></FormGroup>
               <FormGroup label="Base Domain" isRequired fieldId="bp-base-domain" className="pf-v6-u-mt-md"><TextInput id="bp-base-domain" value={blueprint.baseDomain} onChange={(_e, val) => onChangeField('baseDomain', val)} placeholder="ocp.internal" /></FormGroup>
               <FormGroup label="Topology" className="pf-v6-u-mt-md">
-                <div style={{ display: 'flex', gap: '20px', flexWrap: 'wrap' }}>
+                <div className="choice-row">
                   <Radio id="topo-compact" name="t-g" label="Compact" isChecked={blueprint.controlPlaneTopology === 'Compact'} onChange={() => onChangeField('controlPlaneTopology', 'Compact')} />
                   <Radio id="topo-ha" name="t-g" label="Highly Available" isChecked={blueprint.controlPlaneTopology === 'HighlyAvailable'} onChange={() => onChangeField('controlPlaneTopology', 'HighlyAvailable')} />
                   <Radio id="topo-sno" name="t-g" label="Single node" isChecked={blueprint.controlPlaneTopology === 'SingleNode'} onChange={() => onChangeField('controlPlaneTopology', 'SingleNode')} />
@@ -1218,12 +1360,16 @@ function BlueprintStep({ blueprint, onChangeField, onChangeListField, onAddRegis
         </GalleryItem>
         <GalleryItem>
           <Card isPlain className="openshift-node-card" style={{ height: '100%' }}>
-            <CardHeader><Title headingLevel="h2" size="lg">Cluster Network Services</Title></CardHeader>
+            <CardHeader>
+              <CardTitle helpHeader="Cluster network" helpBody="These addresses live on the machine network. The gateway is the default route. The API and ingress VIPs are unused addresses that the cluster shares.">
+                Cluster Network
+              </CardTitle>
+            </CardHeader>
             <CardBody>
               <FormGroup
                 label="Machine network CIDR"
                 fieldId="bp-machine-network-cidr"
-                labelHelp={<span>Subnet where the OpenShift hosts are connected, for example 192.0.2.0/24.</span>}
+                labelHelp={<FieldHelp header="Machine network CIDR" body="The subnet where the OpenShift hosts are connected, for example 192.0.2.0/24. Every node address, the gateway, and the VIPs must sit in this range." />}
               >
                 <TextInput
                   id="bp-machine-network-cidr"
@@ -1232,44 +1378,43 @@ function BlueprintStep({ blueprint, onChangeField, onChangeListField, onAddRegis
                   placeholder="192.0.2.0/24"
                 />
               </FormGroup>
-              <FormGroup label="Network gateway" fieldId="bp-network-gateway" className="pf-v6-u-mt-md">
+              <FormGroup
+                label="Network gateway"
+                fieldId="bp-network-gateway"
+                className="pf-v6-u-mt-md"
+                labelHelp={<FieldHelp header="Network gateway" body="The default router for the machine network. The DHCP address pool is configured elsewhere and is not stored on this page." />}
+              >
                 <TextInput id="bp-network-gateway" value={blueprint.networkGateway || ''} onChange={(_event, value) => onChangeField('networkGateway', value)} placeholder="192.0.2.1" />
-                <HelperText><HelperTextItem>Written as networkGateway. The DHCP pool is not stored here.</HelperTextItem></HelperText>
+                <HelperText><HelperTextItem>Default router for hosts on the machine network. The DHCP pool is not stored here.</HelperTextItem></HelperText>
               </FormGroup>
-              <FormGroup label="API VIP" fieldId="bp-api-vip" className="pf-v6-u-mt-md">
+              <FormGroup
+                label="API VIP"
+                fieldId="bp-api-vip"
+                className="pf-v6-u-mt-md"
+                labelHelp={<FieldHelp header="API VIP" body="A spare machine-network address used by the Kubernetes API. Compact and Highly Available clusters need this address. A single-node cluster can leave it blank." />}
+              >
                 <TextInput id="bp-api-vip" value={blueprint.apiVip || ''} onChange={(_event, value) => onChangeField('apiVip', value)} placeholder="192.0.2.2" />
-                <HelperText><HelperTextItem>Written as apiVip. Compact and Highly Available need this address. Single node leaves it blank.</HelperTextItem></HelperText>
+                <HelperText><HelperTextItem>Shared API address on the machine network. Compact and Highly Available need this address. Single node leaves it blank.</HelperTextItem></HelperText>
               </FormGroup>
-              <FormGroup label="Ingress VIP" fieldId="bp-ingress-vip" className="pf-v6-u-mt-md">
+              <FormGroup
+                label="Ingress VIP"
+                fieldId="bp-ingress-vip"
+                className="pf-v6-u-mt-md"
+                labelHelp={<FieldHelp header="Ingress VIP" body="A spare machine-network address used by application routes. Use a different address from the API VIP and from every node." />}
+              >
                 <TextInput id="bp-ingress-vip" value={blueprint.ingressVip || ''} onChange={(_event, value) => onChangeField('ingressVip', value)} placeholder="192.0.2.3" />
-                <HelperText><HelperTextItem>Written as ingressVip. Use a different machine-network address from the API VIP and from every node.</HelperTextItem></HelperText>
-              </FormGroup>
-              <FormGroup label="DNS servers" fieldId="bp-dns-servers">
-                <TextArea
-                  id="bp-dns-servers"
-                  value={(blueprint.dnsServers || []).join('\n')}
-                  onChange={(_event, value) => onChangeListField('dnsServers', value)}
-                  placeholder={'192.0.2.35'}
-                  rows={3}
-                />
-                <HelperText><HelperTextItem>Enter one IP address or hostname per line.</HelperTextItem></HelperText>
-              </FormGroup>
-              <FormGroup label="NTP sources" fieldId="bp-ntp-servers">
-                <TextArea
-                  id="bp-ntp-servers"
-                  value={(blueprint.ntpServers || []).join('\n')}
-                  onChange={(_event, value) => onChangeListField('ntpServers', value)}
-                  placeholder={'time1.example.com\ntime2.example.com'}
-                  rows={3}
-                />
-                <HelperText><HelperTextItem>Enter one server IP address or hostname per line.</HelperTextItem></HelperText>
+                <HelperText><HelperTextItem>Shared application address on the machine network. Use a different address from the API VIP and from every node.</HelperTextItem></HelperText>
               </FormGroup>
             </CardBody>
           </Card>
         </GalleryItem>
         <GalleryItem>
           <Card isPlain className="openshift-node-card" style={{ height: '100%' }}>
-            <CardHeader><Title headingLevel="h2" size="lg">Ansible Workspace</Title></CardHeader>
+            <CardHeader>
+              <CardTitle helpHeader="Ansible workspace" helpBody="Generated inventory and variable files are written under this directory. The path must stay inside the mounted workspace.">
+                Ansible Workspace
+              </CardTitle>
+            </CardHeader>
             <CardBody>
               <p>Choose where generated inventory and variable files will be written. The selected directory must be inside the mounted workspace.</p>
               <FormGroup label="Workspace directory" isRequired fieldId="ansible-output-directory">
@@ -1288,44 +1433,72 @@ function BlueprintStep({ blueprint, onChangeField, onChangeListField, onAddRegis
             </CardBody>
           </Card>
         </GalleryItem>
-        {/* Card B: Registry & Disconnected Air-Gap Mirrors */}
-        <GalleryItem>
-          <Card isPlain className="openshift-node-card" style={{ height: '100%' }}>
-            <CardHeader><Title headingLevel="h2" size="lg">Registry Sync</Title></CardHeader>
-            <CardBody>
-              <FormGroup label="Air-Gapped Mirror Registries" fieldId="bp-mirrors">
-                {blueprint.mirrorRegistries.map((registry, index) => (
-                  <div key={index} className="blueprint-registry-row">
-                    <TextInput
-                      id={`bp-mirror-${index}`}
-                      placeholder="registry.example.com:5000"
-                      value={registry}
-                      onChange={(_event, value) => onRegistryChange(index, value)}
-                    />
-                    <Button variant="danger" onClick={() => onRemoveRegistry(index)}>Remove</Button>
-                  </div>
-                ))}
-                <Button variant="secondary" onClick={onAddRegistry} className="pf-v6-u-mt-xs">
-                  <AddCircleOIcon /> Add mirror source
-                </Button>
-              </FormGroup>
-            </CardBody>
-          </Card>
-        </GalleryItem>
-        {/* Card C: non-secret CA trust configuration */}
-        <GalleryItem>
-          <Card isPlain className="openshift-node-card" style={{ height: '100%' }}>
-            <CardHeader><Title headingLevel="h2" size="lg"><KeyIcon className="pf-v6-u-mr-xs" style={{ color: '#ee0000' }} /> Enterprise Security & CA Trust</Title></CardHeader>
-            <CardBody>
-              <FormGroup label="Additional Trust Bundle (Root CA Certificate PEM)" fieldId="bp-ca-certs">
-                <TextArea style={{ resize: 'vertical', minHeight: '80px', fontFamily: 'monospace', fontSize: '0.85rem' }} id="bp-ca-certs" value={blueprint.caCertBundle} onChange={(_e, val) => onChangeField('caCertBundle', val)} placeholder="-----BEGIN CERTIFICATE-----\nMIID5TCCAs2gAwIBAgIJAK...\n-----END CERTIFICATE-----" />
-              </FormGroup>
-              <InstallSecrets outputDirectory={outputDirectory} httpsEnabled={httpsEnabled} />
-              <p>BMC passwords are entered only when inventory is retrieved, and they are not stored. The pull secret and the SSH key are not written to inventory, group_vars, host_vars, or the database.</p>
-            </CardBody>
-          </Card>
-        </GalleryItem>
       </Gallery>
+      <Card isPlain className="openshift-node-card pf-v6-u-mt-md">
+        <CardHeader>
+          <CardTitle helpHeader="Advanced cluster settings" helpBody="DNS, time servers, disconnected registry mirrors, and extra CA certificates. Leave these collapsed unless this environment needs them.">
+            Advanced
+          </CardTitle>
+        </CardHeader>
+        <CardBody>
+          <ExpandableSection
+            toggleText={advancedOpen ? 'Hide advanced settings' : 'Show DNS, NTP, mirrors, and CA trust'}
+            isExpanded={advancedOpen}
+            onToggle={(_event, expanded) => setAdvancedOpen(expanded)}
+          >
+            <FormGroup label="DNS servers" fieldId="bp-dns-servers">
+              <TextArea
+                id="bp-dns-servers"
+                value={(blueprint.dnsServers || []).join('\n')}
+                onChange={(_event, value) => onChangeListField('dnsServers', value)}
+                placeholder={'192.0.2.35'}
+                rows={3}
+              />
+              <HelperText><HelperTextItem>Enter one IP address or hostname per line.</HelperTextItem></HelperText>
+            </FormGroup>
+            <FormGroup label="NTP sources" fieldId="bp-ntp-servers" className="pf-v6-u-mt-md">
+              <TextArea
+                id="bp-ntp-servers"
+                value={(blueprint.ntpServers || []).join('\n')}
+                onChange={(_event, value) => onChangeListField('ntpServers', value)}
+                placeholder={'time1.example.com\ntime2.example.com'}
+                rows={3}
+              />
+              <HelperText><HelperTextItem>Enter one server IP address or hostname per line.</HelperTextItem></HelperText>
+            </FormGroup>
+            <FormGroup label="Air-gapped mirror registries" fieldId="bp-mirrors" className="pf-v6-u-mt-md">
+              {blueprint.mirrorRegistries.map((registry, index) => (
+                <div key={index} className="blueprint-registry-row">
+                  <TextInput
+                    id={`bp-mirror-${index}`}
+                    placeholder="registry.example.com:5000"
+                    value={registry}
+                    onChange={(_event, value) => onRegistryChange(index, value)}
+                  />
+                  <Button variant="secondary" onClick={() => onRemoveRegistry(index)}>Remove</Button>
+                </div>
+              ))}
+              <Button variant="secondary" onClick={onAddRegistry} className="pf-v6-u-mt-xs">
+                <AddCircleOIcon /> Add mirror source
+              </Button>
+            </FormGroup>
+            <FormGroup label="Additional trust bundle (root CA certificate PEM)" fieldId="bp-ca-certs" className="pf-v6-u-mt-md">
+              <TextArea style={{ resize: 'vertical', minHeight: '5rem', fontFamily: 'monospace', fontSize: '0.85rem' }} id="bp-ca-certs" value={blueprint.caCertBundle} onChange={(_e, val) => onChangeField('caCertBundle', val)} placeholder="-----BEGIN CERTIFICATE-----\nMIID5TCCAs2gAwIBAgIJAK...\n-----END CERTIFICATE-----" />
+            </FormGroup>
+          </ExpandableSection>
+        </CardBody>
+      </Card>
+      <Card isPlain className="openshift-node-card pf-v6-u-mt-md">
+        <CardHeader>
+          <CardTitle helpHeader="Install secrets" helpBody="The pull secret and SSH key stay in the workspace vault. They are not written to inventory files or the database.">
+            <KeyIcon className="pf-v6-u-mr-xs page-title-icon" /> Install secrets
+          </CardTitle>
+        </CardHeader>
+        <CardBody>
+          <InstallSecrets outputDirectory={outputDirectory} httpsEnabled={httpsEnabled} />
+          <p>BMC passwords are entered only when inventory is retrieved, and they are not stored. The pull secret and the SSH key are not written to inventory, group_vars, host_vars, or the database.</p>
+        </CardBody>
+      </Card>
       </div>
     </PageSection>
   );
@@ -1349,7 +1522,7 @@ function RedfishManagementStep({
     setStatus('');
     try {
       await onSaveEndpoints();
-      setStatus('Redfish BMC profiles saved in SQLite.');
+      setStatus('BMC profiles saved.');
     } catch (saveError) {
       setError(saveError.message);
     }
@@ -1435,13 +1608,12 @@ function RedfishEndpointCard({ endpoint, index, httpsEnabled, onChange, onRemove
   };
 
   return (
-    <Card isPlain className="openshift-node-card" style={{ marginTop: '16px' }}>
-      <CardHeader style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <Title headingLevel="h4" size="md">BMC profile {index + 1}</Title>
-        <Button variant="plain" aria-label={`Remove BMC profile ${index + 1}`} onClick={() => onRemove(endpoint.id)} style={{ color: '#a30000' }}><TrashIcon /></Button>
+    <Card isPlain className="openshift-node-card" style={{ marginTop: '1rem' }}>
+      <CardHeader>
+        <Title headingLevel="h4" size="md">BMC profile {index + 1}{endpoint.name ? `: ${endpoint.name}` : ''}</Title>
       </CardHeader>
       <CardBody>
-        <Gallery hasGutter minWidths={{ default: '220px' }}>
+        <Gallery hasGutter minWidths={{ default: '13.75rem' }}>
           <GalleryItem><FormGroup label="Profile name" isRequired fieldId={`redfish-name-${endpoint.id}`}><TextInput id={`redfish-name-${endpoint.id}`} value={endpoint.name} onChange={(_event, value) => onChange(endpoint.id, 'name', value)} /></FormGroup></GalleryItem>
           <GalleryItem>
             <FormGroup label="Redfish HTTPS URL" isRequired fieldId={`redfish-url-${endpoint.id}`}>
@@ -1450,7 +1622,7 @@ function RedfishEndpointCard({ endpoint, index, httpsEnabled, onChange, onRemove
             </FormGroup>
           </GalleryItem>
         </Gallery>
-        <Gallery hasGutter minWidths={{ default: '220px' }} style={{ marginTop: '16px' }}>
+        <Gallery hasGutter minWidths={{ default: '13.75rem' }} style={{ marginTop: '1rem' }}>
           <GalleryItem><FormGroup label="BMC username" isRequired fieldId={`redfish-user-${endpoint.id}`}><TextInput id={`redfish-user-${endpoint.id}`} autoComplete="off" value={username} onChange={(_event, value) => setUsername(value)} /></FormGroup></GalleryItem>
           <GalleryItem><FormGroup label="BMC password" isRequired fieldId={`redfish-password-${endpoint.id}`}><TextInput id={`redfish-password-${endpoint.id}`} type="password" autoComplete="new-password" value={password} onChange={(_event, value) => setPassword(value)} /></FormGroup></GalleryItem>
         </Gallery>
@@ -1461,11 +1633,21 @@ function RedfishEndpointCard({ endpoint, index, httpsEnabled, onChange, onRemove
           onChange={(_event, checked) => setAllowUntrustedTls(checked)}
           className="pf-v6-u-mt-md"
         />
-        <div style={{ display: 'flex', gap: '12px', alignItems: 'center', marginTop: '12px' }}>
+        <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'center', marginTop: '0.75rem', flexWrap: 'wrap' }}>
           <Button variant="secondary" onClick={retrieve} isDisabled={!httpsEnabled || busy || !username || !password}>
             {busy ? 'Retrieving inventory...' : 'Retrieve Redfish inventory'}
           </Button>
           <span role={error ? 'alert' : 'status'} style={{ color: error ? '#a30000' : '#4f5255' }}>{error || status}</span>
+        </div>
+        <div className="bmc-profile-actions">
+          <Button
+            variant="secondary"
+            aria-label={`Remove BMC profile ${endpoint.name || index + 1}`}
+            onClick={() => onRemove(endpoint.id)}
+            icon={<TrashIcon />}
+          >
+            Remove
+          </Button>
         </div>
       </CardBody>
     </Card>
@@ -1541,13 +1723,13 @@ function DiscoveredNodesPage({ nodes, assignments, onAssignmentChange, inventory
         )}
 
         {discoveredNodes.length || unlinkedInventoryItems.length ? (
-          <div style={{ overflowX: 'auto', backgroundColor: '#fff', border: '1px solid #d2d2d2', borderRadius: '4px' }}>
+          <div className="discovery-table-wrap">
             <table className="workflow-discovery-table">
               <thead>
                 <tr>
                   <th>Node or inventory name</th>
                   <th>Link</th>
-                  <th aria-label="Actions"></th>
+                  <th>Actions</th>
                 </tr>
               </thead>
               <tbody>
@@ -1556,11 +1738,11 @@ function DiscoveredNodesPage({ nodes, assignments, onAssignmentChange, inventory
                   const assignment = assignments[node.uuid] || {};
                   const hasDraft = Boolean(assignments[node.uuid]);
                   return (
-                    <tr key={node.uuid}>
+                    <tr key={node.uuid} id={`discovered-node-${node.uuid}`} tabIndex={-1}>
                       <td>
                         <strong>{node.serial_number || 'Serial unavailable'}</strong>
                         {node.source === 'redfish' && <div>{node.bmc_address || 'BMC address unavailable'}</div>}
-                        <small style={{ color: '#6a6e73' }}>{node.source === 'redfish' ? 'Redfish' : 'IPA'} · UUID {node.uuid}</small>
+                        <small style={{ color: '#6a6e73', display: 'block' }}>{node.source === 'redfish' ? 'Redfish' : 'IPA'} · UUID {node.uuid}</small>
                       </td>
                       <td className="assignment-cell">
                         {currentHost && !hasDraft ? (
@@ -1616,9 +1798,16 @@ function DiscoveredNodesPage({ nodes, assignments, onAssignmentChange, inventory
                         )}
                       </td>
                       <td className="node-action-cell">
-                        <Button variant="plain" aria-label={`Delete discovered node ${node.serial_number || node.uuid}`} onClick={() => onDeleteNode(node)} style={{ color: '#a30000' }}>
-                          <TrashIcon />
-                        </Button>
+                        <div className="row-danger-actions">
+                          <Button
+                            variant="secondary"
+                            aria-label={`Delete discovered node ${node.serial_number || node.uuid}`}
+                            onClick={() => onDeleteNode(node)}
+                            icon={<TrashIcon />}
+                          >
+                            Delete
+                          </Button>
+                        </div>
                       </td>
                     </tr>
                   );
@@ -1632,7 +1821,7 @@ function DiscoveredNodesPage({ nodes, assignments, onAssignmentChange, inventory
                     return !node.preferences?.ansibleHost || Boolean(nodeAssignment?.unlink);
                   });
                   return (
-                    <tr key={item.uuid}>
+                    <tr key={item.uuid} id={`discovered-node-${item.uuid}`} tabIndex={-1}>
                       <td>
                         <strong>{item.preferences?.ansibleHost}</strong>
                         <div>Inventory name · awaiting discovered hardware</div>
@@ -1661,9 +1850,16 @@ function DiscoveredNodesPage({ nodes, assignments, onAssignmentChange, inventory
                         </FormGroup>
                       </td>
                       <td className="node-action-cell">
-                        <Button variant="plain" aria-label={`Delete inventory name ${item.preferences?.ansibleHost}`} onClick={() => onDeleteNode(item)} style={{ color: '#a30000' }}>
-                          <TrashIcon />
-                        </Button>
+                        <div className="row-danger-actions">
+                          <Button
+                            variant="secondary"
+                            aria-label={`Delete inventory name ${item.preferences?.ansibleHost}`}
+                            onClick={() => onDeleteNode(item)}
+                            icon={<TrashIcon />}
+                          >
+                            Delete
+                          </Button>
+                        </div>
                       </td>
                     </tr>
                   );
@@ -1672,9 +1868,15 @@ function DiscoveredNodesPage({ nodes, assignments, onAssignmentChange, inventory
             </table>
           </div>
         ) : (
-          <Card isPlain className="openshift-node-card">
-            <CardBody><p>No discovered nodes or unlinked inventory names. Refresh after IPA reports arrive, or add inventory names above.</p></CardBody>
-          </Card>
+          <div className="empty-workflow-state">
+            <strong>No discovered nodes or inventory names yet</strong>
+            <span>Refresh after IPA reports arrive, or add an inventory name above.</span>
+            <div className="empty-workflow-actions">
+              <Button variant="primary" onClick={onRefresh} isDisabled={isRefreshing}>
+                {isRefreshing ? 'Refreshing...' : 'Refresh inventory'}
+              </Button>
+            </div>
+          </div>
         )}
 
         <div className="workflow-actions pf-v6-u-mt-xl">
@@ -1688,7 +1890,242 @@ function DiscoveredNodesPage({ nodes, assignments, onAssignmentChange, inventory
   );
 }
 
-function InventoryStep({ nodes, configs, onChangeField, onBondToggle, onReview, onCommitConfiguration, isSavingConfiguration, status, error }) {
+function InventoryNodeCard({ node, cfg, onChangeField, onBondToggle }) {
+  const [hardwareOpen, setHardwareOpen] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(cfg.netType === 'bond');
+  const hasHardware = true;
+  const selectedHardware = node;
+
+  return (
+    <Card isPlain className="openshift-node-card" id={`inventory-node-${node.uuid}`} tabIndex={-1}>
+      <CardHeader style={{ paddingBottom: '0.5rem' }}>
+        <div>
+          <Title headingLevel="h3" size="lg" style={{ color: '#151515' }}>
+            <strong>
+              Node Host: {selectedHardware.serial_number || 'Serial unavailable'} ({cfg.ansibleHost || 'Unnamed host'})
+            </strong>
+          </Title>
+          <small style={{ color: '#6a6e73', fontFamily: 'monospace' }}>UUID: {selectedHardware.uuid}</small>
+        </div>
+        <Label status="success" icon={<CheckCircleIcon />}>
+          IPA/Redfish Inventory Received
+        </Label>
+      </CardHeader>
+      <CardBody style={{ paddingTop: '0.5rem' }}>
+        <div className="hardware-profile">
+          <ExpandableSection
+            toggleText={hardwareSummary(selectedHardware.inventory)}
+            isExpanded={hardwareOpen}
+            onToggle={(_event, expanded) => setHardwareOpen(expanded)}
+          >
+            <div>{selectedHardware.inventory.cpus.count} cores ({selectedHardware.inventory.cpus.model})</div>
+            <div>{Math.round(selectedHardware.inventory.memory.total / 1073741824)} GB RAM</div>
+            <div className="node-device-lists">
+              <div>
+                <strong>Storage devices ({(selectedHardware.inventory.disks || []).length})</strong>
+                <div className="node-device-list">
+                  {(selectedHardware.inventory.disks || []).length === 0 && <div>No storage devices reported</div>}
+                  {(selectedHardware.inventory.disks || []).map((disk) => (
+                    <div key={disk.serial}>{disk.model} — {disk.name || disk.serial} ({Math.round(disk.size / 1000000000)} GB)</div>
+                  ))}
+                </div>
+              </div>
+              <div>
+                <strong>NICs ({(selectedHardware.inventory.interfaces || []).length})</strong>
+                <div className="node-device-list">
+                  {(selectedHardware.inventory.interfaces || []).length === 0 && <div>No NICs reported</div>}
+                  {(selectedHardware.inventory.interfaces || []).map((nic) => (
+                    <div key={nic.name}>{nic.name} [{nic.mac}]</div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </ExpandableSection>
+        </div>
+        <FormGroup label="Install disk" isRequired fieldId={`disk-${node.uuid}`} className="pf-v6-u-mb-md">
+          <FormSelect id={`disk-${node.uuid}`} value={cfg.rootDisk || ''} onChange={(_e, val) => onChangeField(node.uuid, 'rootDisk', val)} isDisabled={!hasHardware}>
+            <FormSelectOption value="" label="-- Choose target drive --" isDisabled />
+            {(selectedHardware?.inventory.disks || []).map(d => {
+              const speedTag = d.model.toLowerCase().includes('nvme') ? ' [Fastest: NVMe]' : d.model.toLowerCase().includes('ssd') ? ' [Fast: SSD]' : '';
+              return <FormSelectOption key={d.serial} value={d.serial} label={`${d.model}${speedTag} (${Math.round(d.size / 1000000000)} GB)`} />;
+            })}
+          </FormSelect>
+          <HelperText><HelperTextItem>OpenShift installs on this disk. The other reported drives stay in the host inventory.</HelperTextItem></HelperText>
+        </FormGroup>
+        <Title headingLevel="h4" size="md" className="pf-v6-u-mb-xs" style={{ display: 'flex', alignItems: 'center', color: '#151515' }}><NetworkIcon className="pf-v6-u-mr-xs" style={{ color: '#4f5255' }} /> Machine network</Title>
+        <div className="choice-row pf-v6-u-mb-sm">
+          <Radio id={`net-single-${node.uuid}`} name={`net-${node.uuid}`} label="Standalone NIC" isChecked={cfg.netType === 'single'} onChange={() => onChangeField(node.uuid, 'netType', 'single')} isDisabled={!hasHardware} />
+          <Radio
+            id={`net-bond-${node.uuid}`}
+            name={`net-${node.uuid}`}
+            label="Aggregated Bond"
+            isChecked={cfg.netType === 'bond'}
+            onChange={() => {
+              onChangeField(node.uuid, 'netType', 'bond');
+              setAdvancedOpen(true);
+            }}
+            isDisabled={!hasHardware}
+          />
+        </div>
+        {cfg.netType === 'single' && (
+          <div className="nic-mode-panel">
+            <FormGroup label="Machine-network NIC" isRequired fieldId={`s-nic-${node.uuid}`} className="pf-v6-u-mb-sm">
+              <FormSelect
+                id={`s-nic-${node.uuid}`}
+                value={cfg.singleNic || ''}
+                onChange={(_event, value) => onChangeField(node.uuid, 'singleNic', value)}
+                isDisabled={!hasHardware}
+              >
+                <FormSelectOption value="" label="-- Choose port --" isDisabled />
+                {(selectedHardware?.inventory.interfaces || []).map((nic) => {
+                  const linkIndicator = nic.linkStatus === 'up'
+                    ? 'Connected'
+                    : nic.linkStatus === 'down'
+                      ? 'Disconnected'
+                      : 'Unknown';
+                  return (
+                    <FormSelectOption
+                      key={nic.name}
+                      value={nic.name}
+                      label={`${linkIndicator} — ${nic.name} [${nic.mac}]`}
+                    />
+                  );
+                })}
+              </FormSelect>
+              <HelperText><HelperTextItem>The other reported NICs stay in the host inventory.</HelperTextItem></HelperText>
+            </FormGroup>
+          </div>
+        )}
+        <FormGroup label="Roles" fieldId={`role-${node.uuid}`} className="pf-v6-u-mt-md">
+          <div className="choice-row">
+            {NODE_ROLES.map((role) => (
+              <Checkbox
+                key={role}
+                id={`role-${role}-${node.uuid}`}
+                label={ROLE_LABELS[role]}
+                isChecked={selectedRoles(cfg).includes(role)}
+                onChange={(_event, checked) => {
+                  const nextRoles = NODE_ROLES.filter((name) => (name === role ? checked : selectedRoles(cfg).includes(name)));
+                  onChangeField(node.uuid, 'roles', nextRoles);
+                }}
+                isDisabled={!hasHardware}
+              />
+            ))}
+          </div>
+          <HelperText><HelperTextItem>Compact uses master, worker, and storage on every node. When master is selected with other duties, the installer treats the node as a master.</HelperTextItem></HelperText>
+        </FormGroup>
+        <ExpandableSection
+          className="pf-v6-u-mt-md"
+          toggleText={advancedOpen ? 'Hide advanced network and addressing' : 'Show bond members, VLAN, rendezvous, and last octet'}
+          isExpanded={advancedOpen}
+          onToggle={(_event, expanded) => setAdvancedOpen(expanded)}
+        >
+          {cfg.netType === 'bond' && (
+            <div className="nic-mode-panel">
+              <div className="card-title-row">
+                <strong>Bond members</strong>
+                <FieldHelp header="Bond members" body="A bond joins two or more NICs into one machine-network link. Check every port that should carry cluster traffic." />
+              </div>
+              <div style={{ display: 'grid', gap: '0.25rem' }}>
+                {(selectedHardware?.inventory.interfaces || []).map((nic) => (
+                  <div key={nic.name} className="bond-member-row">
+                    <Checkbox
+                      label={(
+                        <span>
+                          <NicLinkIndicator status={nic.linkStatus} />
+                          {nic.name} [{nic.mac}] — {nic.linkStatus === 'up' ? 'Connected' : nic.linkStatus === 'down' ? 'Disconnected' : 'Unknown'}
+                        </span>
+                      )}
+                      id={`b-n-${node.uuid}-${nic.name}`}
+                      isChecked={(cfg.bondNics || []).includes(nic.name)}
+                      onChange={(_e, checked) => onBondToggle(node.uuid, nic.name, checked)}
+                      isDisabled={!hasHardware}
+                    />
+                  </div>
+                ))}
+              </div>
+              <HelperText><HelperTextItem>Checked NICs form the machine-network bond. Unchecked NICs stay in the host inventory.</HelperTextItem></HelperText>
+            </div>
+          )}
+          {cfg.netType === 'single' && (
+            <div className="choice-row pf-v6-u-mt-sm">
+              <Checkbox
+                label="Enable VLAN encapsulation"
+                id={`v-s-${node.uuid}`}
+                isChecked={cfg.singleVlanEnabled || false}
+                onChange={(_e, chk) => onChangeField(node.uuid, 'singleVlanEnabled', chk)}
+                isDisabled={!hasHardware}
+              />
+              <FieldHelp header="VLAN" body="A VLAN tags machine-network traffic so it can share a physical switch port with other networks. Enter the VLAN ID used on this cluster." />
+              {cfg.singleVlanEnabled && (
+                <TextInput
+                  className="vlan-id-input"
+                  type="number"
+                  placeholder="VLAN ID"
+                  aria-label="VLAN ID"
+                  value={cfg.singleVlanId || ''}
+                  onChange={(_e, val) => onChangeField(node.uuid, 'singleVlanId', val)}
+                />
+              )}
+            </div>
+          )}
+          {cfg.netType === 'bond' && (
+            <div className="choice-row pf-v6-u-mt-sm">
+              <Checkbox
+                label="Attach VLAN to bond0"
+                id={`v-b-${node.uuid}`}
+                isChecked={cfg.bondVlanEnabled || false}
+                onChange={(_e, chk) => onChangeField(node.uuid, 'bondVlanEnabled', chk)}
+                isDisabled={!hasHardware}
+              />
+              <FieldHelp header="VLAN" body="A VLAN tags machine-network traffic on the bond. Enter the VLAN ID used on this cluster." />
+              {cfg.bondVlanEnabled && (
+                <TextInput
+                  className="vlan-id-input"
+                  type="number"
+                  placeholder="VLAN ID"
+                  aria-label="VLAN ID"
+                  value={cfg.bondVlanId || ''}
+                  onChange={(_e, val) => onChangeField(node.uuid, 'bondVlanId', val)}
+                />
+              )}
+            </div>
+          )}
+          <div className="choice-row pf-v6-u-mt-sm">
+            <Checkbox
+              label="Rendezvous host"
+              id={`rendezvous-${node.uuid}`}
+              isChecked={cfg.rendezvous === true}
+              onChange={(_event, checked) => onChangeField(node.uuid, 'rendezvous', checked)}
+              isDisabled={!hasHardware || !selectedRoles(cfg).includes('master')}
+            />
+            <FieldHelp header="Rendezvous host" body="One master holds the rendezvous address that the other nodes contact during install. Only a master can be the rendezvous host." />
+          </div>
+          <HelperText><HelperTextItem>One master holds the rendezvous IP that the other nodes contact during install.</HelperTextItem></HelperText>
+          <FormGroup
+            label="Last octet"
+            fieldId={`octet-${node.uuid}`}
+            className="pf-v6-u-mt-md"
+            labelHelp={<FieldHelp header="Last octet" body="The last number of this node's machine-network address. Combined with the machine network CIDR. Leave blank to keep the address reported by IPA." />}
+          >
+            <TextInput
+              id={`octet-${node.uuid}`}
+              value={cfg.ipv4LastOctet || ''}
+              onChange={(_event, value) => onChangeField(node.uuid, 'ipv4LastOctet', value)}
+              placeholder="15"
+              isDisabled={!hasHardware}
+            />
+            <HelperText>
+              <HelperTextItem>Combined with the machine network to set this node's address. Leave blank to keep the IPA address.</HelperTextItem>
+            </HelperText>
+          </FormGroup>
+        </ExpandableSection>
+      </CardBody>
+    </Card>
+  );
+}
+
+function InventoryStep({ nodes, configs, onChangeField, onBondToggle, onReview, onCommitConfiguration, isSavingConfiguration, status, error, onGoToDiscovered }) {
   const inventoryNodes = nodes.filter((node) => !node.is_placeholder && node.preferences?.ansibleHost);
 
   return (
@@ -1697,187 +2134,32 @@ function InventoryStep({ nodes, configs, onChangeField, onBondToggle, onReview, 
         <div className="workflow-page-header">
           <div>
             <span className="workflow-eyebrow">NODE PREFERENCES</span>
-            <Title headingLevel="h1" size="2xl" className="pf-v6-u-mb-xs"><InfrastructureIcon className="pf-v6-u-mr-sm" style={{ color: '#ee0000' }} /> Inventory Configuration</Title>
-            <p>Choose installation disks, network interfaces, bonds, and VLANs for each assigned node.</p>
+            <Title headingLevel="h1" size="2xl" className="pf-v6-u-mb-xs"><InfrastructureIcon className="pf-v6-u-mr-sm page-title-icon" /> Inventory Configuration</Title>
+            <p>Choose installation disks, network interfaces, and roles for each assigned node.</p>
           </div>
         </div>
         {(error || status) && <p role={error ? 'alert' : 'status'} className={`workflow-status${error ? ' is-error' : ''}`}>{error || status}</p>}
       </div>
       {inventoryNodes.length === 0 && !error && (
-        <Card isPlain className="openshift-node-card">
-          <CardBody>
-            <p>No discovered nodes have been assigned to inventory yet. Use Discovered Nodes to refresh hardware and assign inventory host names.</p>
-          </CardBody>
-        </Card>
+        <div className="empty-workflow-state">
+          <strong>No assigned inventory nodes yet</strong>
+          <span>Link discovered hardware to inventory names, then return here to choose disks and networks.</span>
+          <div className="empty-workflow-actions">
+            <Button variant="primary" onClick={onGoToDiscovered}>Go to Discovered Nodes</Button>
+          </div>
+        </div>
       )}
-      <Gallery hasGutter minWidths={{ default: 'min(100%, 680px)' }}>
-        {inventoryNodes.map(node => {
-          const cfg = configs[node.uuid] || {};
-          const selectedHardware = node;
-          const hasHardware = true;
-          return (
-            <GalleryItem key={node.uuid}>
-              <Card isPlain className="openshift-node-card">
-                <CardHeader style={{ paddingBottom: '8px' }}>
-                  <div>
-                    <Title headingLevel="h3" size="lg" style={{ color: '#151515' }}>
-                      <strong>
-                        Node Host: {selectedHardware.serial_number || 'Serial unavailable'} ({cfg.ansibleHost || 'Unnamed host'})
-                      </strong>
-                    </Title>
-                    <small style={{ color: '#6a6e73', fontFamily: 'monospace' }}>UUID: {selectedHardware.uuid}</small>
-                  </div>
-                  <span style={{ color: '#8a0000', marginLeft: 'auto', fontSize: '0.85rem', fontWeight: '600', backgroundColor: '#ffe6e6', padding: '2px 8px', borderRadius: '2px' }}>
-                    {hasHardware
-                      ? <><CheckCircleIcon className="pf-v6-u-mr-xs" /> {selectedHardware.source === 'redfish' ? 'Redfish Inventory' : 'IPA Inspection'} Received</>
-                      : 'Waiting for IPA hardware'}
-                  </span>
-                </CardHeader>
-                <CardBody style={{ paddingTop: '8px' }}>
-                  <div className="pf-v6-u-mb-md" style={{ backgroundColor: '#f5f5f5', padding: '8px 10px', borderRadius: '4px', fontSize: '0.8rem', borderLeft: '3px solid #c9190b' }}>
-                    <strong>Hardware Profile Data:</strong>
-                    {hasHardware ? (
-                      <div>
-                        <div>{selectedHardware.inventory.cpus.count} Cores ({selectedHardware.inventory.cpus.model})</div>
-                        <div>{Math.round(selectedHardware.inventory.memory.total / 1073741824)} GB RAM Allocated</div>
-                        <div className="node-device-lists">
-                          <div>
-                            <strong>Storage devices ({(selectedHardware.inventory.disks || []).length})</strong>
-                            <div className="node-device-list">
-                              {(selectedHardware.inventory.disks || []).length === 0 && <div>No storage devices reported</div>}
-                              {(selectedHardware.inventory.disks || []).map((disk) => (
-                                <div key={disk.serial}>{disk.model} — {disk.name || disk.serial} ({Math.round(disk.size / 1000000000)} GB)</div>
-                              ))}
-                            </div>
-                          </div>
-                          <div>
-                            <strong>NICs ({(selectedHardware.inventory.interfaces || []).length})</strong>
-                            <div className="node-device-list">
-                              {(selectedHardware.inventory.interfaces || []).length === 0 && <div>No NICs reported</div>}
-                              {(selectedHardware.inventory.interfaces || []).map((nic) => (
-                                <div key={nic.name}>{nic.name} [{nic.mac}]</div>
-                              ))}
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-                    ) : (
-                      <div>Select an IPA node to view hardware</div>
-                    )}
-                  </div>
-                  <FormGroup label="Install disk" isRequired fieldId={`disk-${node.uuid}`} className="pf-v6-u-mb-md">
-                    <FormSelect id={`disk-${node.uuid}`} value={cfg.rootDisk || ''} onChange={(_e, val) => onChangeField(node.uuid, 'rootDisk', val)} isDisabled={!hasHardware}>
-                      <FormSelectOption value="" label="-- Choose target drive --" isDisabled />
-                      {(selectedHardware?.inventory.disks || []).map(d => {
-                        const speedTag = d.model.toLowerCase().includes('nvme') ? ' [Fastest: NVMe]' : d.model.toLowerCase().includes('ssd') ? ' [Fast: SSD]' : '';
-                        return <FormSelectOption key={d.serial} value={d.serial} label={`${d.model}${speedTag} (${Math.round(d.size / 1000000000)} GB)`} />;
-                      })}
-                    </FormSelect>
-                    <HelperText><HelperTextItem>OpenShift installs on this disk. The other reported drives stay in the host inventory.</HelperTextItem></HelperText>
-                  </FormGroup>
-                  <Title headingLevel="h4" size="md" className="pf-v6-u-mb-xs" style={{ display: 'flex', alignItems: 'center', color: '#151515' }}><NetworkIcon className="pf-v6-u-mr-xs" style={{ color: '#4f5255' }} /> Logical Interface Mapping</Title>
-                  <div className="pf-v6-u-mb-sm" style={{ display: 'flex', gap: '20px' }}>
-                    <Radio id={`net-single-${node.uuid}`} name={`net-${node.uuid}`} label="Standalone NIC" isChecked={cfg.netType === 'single'} onChange={() => onChangeField(node.uuid, 'netType', 'single')} isDisabled={!hasHardware} />
-                    <Radio id={`net-bond-${node.uuid}`} name={`net-${node.uuid}`} label="Aggregated Bond" isChecked={cfg.netType === 'bond'} onChange={() => onChangeField(node.uuid, 'netType', 'bond')} isDisabled={!hasHardware} />
-                  </div>
-                  {cfg.netType === 'single' && (
-                    <div style={{ border: '1px solid #d2d2d2', padding: '12px', borderRadius: '4px', backgroundColor: '#fafafa' }}>
-                      <FormGroup label="Machine-network NIC" isRequired fieldId={`s-nic-${node.uuid}`} className="pf-v6-u-mb-sm">
-                        <FormSelect
-                          id={`s-nic-${node.uuid}`}
-                          value={cfg.singleNic || ''}
-                          onChange={(_event, value) => onChangeField(node.uuid, 'singleNic', value)}
-                          isDisabled={!hasHardware}
-                        >
-                          <FormSelectOption value="" label="-- Choose port --" isDisabled />
-                          {(selectedHardware?.inventory.interfaces || []).map((nic) => {
-                            const linkIndicator = nic.linkStatus === 'up'
-                              ? '🟩 Connected'
-                              : nic.linkStatus === 'down'
-                                ? '🟥 Disconnected'
-                                : '⬜ Unknown';
-                            return (
-                              <FormSelectOption
-                                key={nic.name}
-                                value={nic.name}
-                                label={`${linkIndicator} — ${nic.name} [${nic.mac}]`}
-                              />
-                            );
-                          })}
-                        </FormSelect>
-                        <HelperText><HelperTextItem>The other reported NICs stay in the host inventory.</HelperTextItem></HelperText>
-                      </FormGroup>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }} className="pf-v6-u-mt-sm"><Checkbox label="Enable VLAN Encapsulation" id={`v-s-${node.uuid}`} isChecked={cfg.singleVlanEnabled || false} onChange={(_e, chk) => onChangeField(node.uuid, 'singleVlanEnabled', chk)} isDisabled={!hasHardware} />{cfg.singleVlanEnabled && <TextInput style={{ maxWidth: '90px', height: '26px', fontSize: '0.85rem' }} type="number" placeholder="VLAN ID" value={cfg.singleVlanId || ''} onChange={(_e, val) => onChangeField(node.uuid, 'singleVlanId', val)} />}</div>
-                    </div>
-                  )}
-                  {cfg.netType === 'bond' && (
-                    <div style={{ border: '1px solid #d2d2d2', padding: '12px', borderRadius: '4px', backgroundColor: '#f4f6f9' }}>
-                      <div style={{ display: 'grid', gap: '4px' }}>
-                        {(selectedHardware?.inventory.interfaces || []).map((nic) => (
-                          <div key={nic.name} style={{ padding: '6px 8px', border: '1px solid #d2d2d2', borderRadius: '3px', backgroundColor: '#fff' }}>
-                            <Checkbox
-                              label={(
-                                <span>
-                                  <NicLinkIndicator status={nic.linkStatus} />
-                                  {nic.name} [{nic.mac}] — {nic.linkStatus === 'up' ? 'Connected' : nic.linkStatus === 'down' ? 'Disconnected' : 'Unknown'}
-                                </span>
-                              )}
-                              id={`b-n-${node.uuid}-${nic.name}`}
-                              isChecked={(cfg.bondNics || []).includes(nic.name)}
-                              onChange={(_e, checked) => onBondToggle(node.uuid, nic.name, checked)}
-                              isDisabled={!hasHardware}
-                            />
-                          </div>
-                        ))}
-                      </div>
-                      <HelperText><HelperTextItem>Checked NICs form the machine-network bond. Unchecked NICs stay in the host inventory.</HelperTextItem></HelperText>
-                      <div style={{ borderTop: '1px dashed #c5c5c5' }} className="pf-v6-u-mt-sm pf-v6-u-pt-sm"><div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}><Checkbox label="Attach VLAN to bond0" id={`v-b-${node.uuid}`} isChecked={cfg.bondVlanEnabled || false} onChange={(_e, chk) => onChangeField(node.uuid, 'bondVlanEnabled', chk)} isDisabled={!hasHardware} />{cfg.bondVlanEnabled && <TextInput style={{ maxWidth: '90px', height: '26px', fontSize: '0.85rem' }} type="number" placeholder="VLAN ID" value={cfg.bondVlanId || ''} onChange={(_e, val) => onChangeField(node.uuid, 'bondVlanId', val)} />}</div></div>
-                    </div>
-                  )}
-                  <FormGroup label="Roles" fieldId={`role-${node.uuid}`} className="pf-v6-u-mt-md">
-                    <div style={{ display: 'flex', gap: '20px', flexWrap: 'wrap' }}>
-                      {NODE_ROLES.map((role) => (
-                        <Checkbox
-                          key={role}
-                          id={`role-${role}-${node.uuid}`}
-                          label={ROLE_LABELS[role]}
-                          isChecked={selectedRoles(cfg).includes(role)}
-                          onChange={(_event, checked) => {
-                            const nextRoles = NODE_ROLES.filter((name) => (name === role ? checked : selectedRoles(cfg).includes(name)));
-                            onChangeField(node.uuid, 'roles', nextRoles);
-                          }}
-                          isDisabled={!hasHardware}
-                        />
-                      ))}
-                    </div>
-                    <HelperText><HelperTextItem>Written as roles in host_vars. Compact checks all three. A master is the installer role when it is selected with other duties.</HelperTextItem></HelperText>
-                  </FormGroup>
-                  <Checkbox
-                    className="pf-v6-u-mt-sm"
-                    label="Rendezvous host"
-                    id={`rendezvous-${node.uuid}`}
-                    isChecked={cfg.rendezvous === true}
-                    onChange={(_event, checked) => onChangeField(node.uuid, 'rendezvous', checked)}
-                    isDisabled={!hasHardware || !selectedRoles(cfg).includes('master')}
-                  />
-                  <HelperText><HelperTextItem>Written as rendezvous. One master holds the rendezvous IP.</HelperTextItem></HelperText>
-                  <FormGroup label="Last octet" fieldId={`octet-${node.uuid}`} className="pf-v6-u-mt-md">
-                    <TextInput
-                      id={`octet-${node.uuid}`}
-                      value={cfg.ipv4LastOctet || ''}
-                      onChange={(_event, value) => onChangeField(node.uuid, 'ipv4LastOctet', value)}
-                      placeholder="15"
-                      isDisabled={!hasHardware}
-                    />
-                    <HelperText>
-                      <HelperTextItem>Written as ipv4LastOctet in host_vars. Combined with the machine network. Leave blank to keep the IPA address.</HelperTextItem>
-                    </HelperText>
-                  </FormGroup>
-                </CardBody>
-              </Card>
-            </GalleryItem>
-          );
-        })}
+      <Gallery hasGutter minWidths={{ default: 'min(100%, 42.5rem)' }}>
+        {inventoryNodes.map((node) => (
+          <GalleryItem key={node.uuid}>
+            <InventoryNodeCard
+              node={node}
+              cfg={configs[node.uuid] || {}}
+              onChangeField={onChangeField}
+              onBondToggle={onBondToggle}
+            />
+          </GalleryItem>
+        ))}
       </Gallery>
       <div className="workflow-actions">
         <div>
@@ -1894,7 +2176,7 @@ function InventoryStep({ nodes, configs, onChangeField, onBondToggle, onReview, 
   );
 }
 
-function InventoryReviewPage({ nodes, configs, machineNetworkCidr, outputDirectory, status, error, isRefreshing, onRefresh, onBack, onConfirm, configPreview, onViewYaml, ocpInstallEnabled, httpsEnabled }) {
+function InventoryReviewPage({ nodes, configs, machineNetworkCidr, outputDirectory, status, error, isRefreshing, onRefresh, onBack, onConfirm, configPreview, onViewYaml, ocpInstallEnabled, httpsEnabled, onGoToDiscovered, onGoToBlueprint, onGoToInventory }) {
   const discoveredNodes = nodes.filter((node) => !node.is_placeholder);
   const unnamedNodes = nodes.filter((node) => !configs[node.uuid]?.ansibleHost?.trim());
   const missingSerials = discoveredNodes.filter((node) => !node.serial_number);
@@ -1907,7 +2189,7 @@ function InventoryReviewPage({ nodes, configs, machineNetworkCidr, outputDirecto
 
   return (
     <PageSection variant="default" className="workflow-page">
-      <div style={{ maxWidth: '1100px', margin: '0 auto' }}>
+      <div className="workflow-page-content">
         <div className="workflow-page-header">
           <div>
             <span className="workflow-eyebrow">FINAL CHECK</span>
@@ -1924,9 +2206,34 @@ function InventoryReviewPage({ nodes, configs, machineNetworkCidr, outputDirecto
           </CardHeader>
           <CardBody>
             <p><strong>{nodes.length}</strong> total nodes: <strong>{discoveredNodes.length}</strong> discovered, <strong>{nodes.length - discoveredNodes.length}</strong> named and awaiting hardware.</p>
-            <p><strong>Destination:</strong> {outputDirectory || 'Not configured'}/ocp-metal-ui/</p>
-            {unnamedNodes.length > 0 && <p role="alert" style={{ color: '#a30000' }}>{unnamedNodes.length} node(s) need a host name before continuing.</p>}
-            {missingSerials.length > 0 && <p role="alert" style={{ color: '#a30000' }}>{missingSerials.length} discovered node(s) have no serial number; export will be rejected until each serial is reported.</p>}
+            <div className="output-path-row">
+              <p><strong>Destination:</strong> {outputDirectory ? `${outputDirectory}/ocp-metal-ui/` : 'Not configured'}</p>
+              {outputDirectory ? <CopyButton text={`${outputDirectory}/ocp-metal-ui/`} /> : (
+                <Button variant="link" onClick={onGoToBlueprint}>Set workspace directory</Button>
+              )}
+            </div>
+            {!outputDirectory && (
+              <div className="review-blocker" role="alert">
+                <span>Destination is not configured.</span>
+                <Button variant="secondary" onClick={onGoToBlueprint}>Go to Blueprint workspace directory</Button>
+              </div>
+            )}
+            {unnamedNodes.length > 0 && (
+              <div className="review-blocker" role="alert">
+                <span>{unnamedNodes.length} node(s) need a host name before continuing.</span>
+                <Button variant="secondary" onClick={() => onGoToDiscovered(unnamedNodes[0].uuid)}>
+                  Assign host names on Discovered Nodes
+                </Button>
+              </div>
+            )}
+            {missingSerials.length > 0 && (
+              <div className="review-blocker" role="alert">
+                <span>{missingSerials.length} discovered node(s) have no serial number; export will be rejected until each serial is reported.</span>
+                <Button variant="secondary" onClick={() => onGoToDiscovered(missingSerials[0].uuid)}>
+                  Review nodes missing a serial
+                </Button>
+              </div>
+            )}
           </CardBody>
         </Card>
         {nodes.length > 0 ? (
@@ -1951,19 +2258,49 @@ function InventoryReviewPage({ nodes, configs, machineNetworkCidr, outputDirecto
                   );
                   const vlan = assignedVlan(config);
                   return (
-                    <div key={node.uuid} role="listitem" className="review-roster-item">
-                      <div><strong>Host name</strong><br />{config.ansibleHost || 'Not assigned'}</div>
+                    <div key={node.uuid} role="listitem" className="review-roster-item" id={`review-node-${node.uuid}`}>
+                      <div>
+                        <strong>Host name</strong><br />
+                        {config.ansibleHost || (
+                          <Button variant="link" onClick={() => onGoToDiscovered(node.uuid)}>Assign a host name</Button>
+                        )}
+                      </div>
                       <div><strong>Roles</strong><br />{roleLabel(config)}</div>
                       <div><strong>Rendezvous</strong><br />{config.rendezvous ? 'Yes' : 'No'}</div>
                       <div><strong>Storage devices</strong><br />{(node.inventory?.disks || []).length}</div>
                       <div><strong>NICs</strong><br />{(node.inventory?.interfaces || []).length}</div>
-                      <div><strong>Install disk</strong><br />{config.rootDisk || 'Not chosen'}</div>
-                      <div><strong>Machine NIC</strong><br />{config.netType === 'bond' ? (config.bondNics || []).join(', ') || 'Bond not chosen' : config.singleNic || 'Not chosen'}</div>
+                      <div>
+                        <strong>Install disk</strong><br />
+                        {config.rootDisk || (
+                          node.is_placeholder
+                            ? 'Not chosen'
+                            : <Button variant="link" onClick={() => onGoToInventory(node.uuid)}>Choose install disk</Button>
+                        )}
+                      </div>
+                      <div>
+                        <strong>Machine NIC</strong><br />
+                        {config.netType === 'bond'
+                          ? ((config.bondNics || []).join(', ') || (
+                            node.is_placeholder
+                              ? 'Bond not chosen'
+                              : <Button variant="link" onClick={() => onGoToInventory(node.uuid)}>Choose bond members</Button>
+                          ))
+                          : (config.singleNic || (
+                            node.is_placeholder
+                              ? 'Not chosen'
+                              : <Button variant="link" onClick={() => onGoToInventory(node.uuid)}>Choose machine NIC</Button>
+                          ))}
+                      </div>
                       <div><strong>Address</strong><br />{address}</div>
                       {vlan && (
                         <div><strong>VLAN</strong><br />{vlan}</div>
                       )}
-                      <div><strong>Serial number</strong><br />{node.serial_number || (node.is_placeholder ? 'Awaiting discovery' : 'Not reported')}</div>
+                      <div>
+                        <strong>Serial number</strong><br />
+                        {node.serial_number || (node.is_placeholder
+                          ? 'Awaiting discovery'
+                          : <Button variant="link" onClick={() => onGoToDiscovered(node.uuid)}>Serial not reported</Button>)}
+                      </div>
                       {node.source === 'redfish' && (
                         <div><strong>BMC address</strong><br />{node.bmc_address || 'Not reported'}</div>
                       )}
@@ -1975,16 +2312,30 @@ function InventoryReviewPage({ nodes, configs, machineNetworkCidr, outputDirecto
             </CardBody>
           </Card>
         ) : (
-          <Card isPlain className="openshift-node-card pf-v6-u-mt-md">
-            <CardBody><p>No nodes are currently in the inventory. Go back to add a named host or wait for discovery.</p></CardBody>
-          </Card>
+          <div className="empty-workflow-state pf-v6-u-mt-md">
+            <strong>No nodes are currently in the inventory</strong>
+            <span>Add a named host or wait for discovery, then refresh inventory.</span>
+            <div className="empty-workflow-actions">
+              <Button variant="primary" onClick={() => onGoToDiscovered()}>Go to Discovered Nodes</Button>
+              <Button variant="secondary" onClick={onRefresh} isDisabled={isRefreshing}>
+                {isRefreshing ? 'Refreshing...' : 'Refresh inventory'}
+              </Button>
+            </div>
+          </div>
         )}
-        <p className="yaml-review-note">
-          {configPreview?.installConfigFile
-            ? `Wrote ${configPreview.installConfigFile} and ${configPreview.agentConfigFile}.`
-            : (configPreview?.installFilesMessage
-              || 'Generate writes the inventory under ocp-metal-ui. The pull secret in the Ansible vault, plus an SSH public key, also writes install-config.yaml and agent-config.yaml in cluster-install.')}
-        </p>
+        <div className="yaml-review-note">
+          {configPreview?.installConfigFile ? (
+            <div className="output-path-row">
+              <span>Wrote {configPreview.installConfigFile} and {configPreview.agentConfigFile}.</span>
+              <CopyButton text={`${configPreview.installConfigFile}\n${configPreview.agentConfigFile}`} label="Copy paths" />
+            </div>
+          ) : (
+            <p>
+              {configPreview?.installFilesMessage
+                || 'Generate writes the inventory under ocp-metal-ui. The pull secret in the Ansible vault, plus an SSH public key, also writes install-config.yaml and agent-config.yaml in cluster-install.'}
+            </p>
+          )}
+        </div>
         <div className="workflow-actions pf-v6-u-pt-lg">
           <Button variant="secondary" onClick={onBack}>Back to inventory</Button>
           <div className="yaml-review-actions">
@@ -2160,7 +2511,10 @@ function InstallClusterPanel({ httpsEnabled, generatedAt }) {
               on a terminal. The command asks for the password twice and keeps it in memory
               for 15 minutes. Nothing is typed into this page.
             </p>
-            <pre>{status.unlockCommand}</pre>
+            <div className="output-path-row">
+              <pre>{status.unlockCommand}</pre>
+              <CopyButton text={status.unlockCommand} />
+            </div>
             <p>Then press Install cluster again.</p>
           </div>
         )}
@@ -2174,7 +2528,12 @@ function InstallClusterPanel({ httpsEnabled, generatedAt }) {
             {status.logTail}
           </pre>
         ) : null}
-        {status.logPath && <p className="workflow-action-status">Full log: {status.logPath} in the Ansible workspace.</p>}
+        {status.logPath && (
+          <div className="output-path-row">
+            <p className="workflow-action-status">Full log: {status.logPath} in the Ansible workspace.</p>
+            <CopyButton text={status.logPath} />
+          </div>
+        )}
       </CardBody>
     </Card>
   );
@@ -2227,6 +2586,7 @@ function YamlPopout({ which, installConfig, agentConfig, written, onChoose, onCl
               agent-config.yaml
             </Button>
           </div>
+          <CopyButton text={text} />
           <Button variant="secondary" onClick={onClose}>Close</Button>
         </div>
         {which === 'install' && (
