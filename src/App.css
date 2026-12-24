@@ -904,6 +904,10 @@ div[style*="marginTop: 'auto'"] {
   font-weight: 600;
 }
 
+.copy-feedback-error {
+  color: var(--status-danger, #c9190b);
+}
+
 .output-path-row {
   display: flex;
   flex-wrap: wrap;

@@ -229,7 +229,7 @@ Initial defaults, written when the database is first created:
 | `dnsServers` | `192.0.2.35` |
 | `genesisHostname` | `edge` |
 | `genesisIp` | `192.0.2.35` |
-| `genesisNic` | `eno5` |
+| `genesisNic` | empty (each node defaults to this NIC only if it reports it, otherwise to its only discovered NIC, otherwise the operator chooses) |
 | `mgmtNetworkCidr` | `198.51.100.0/24` |
 | `mgmtVlan` | `280` |
 | `mgmtDc01Octet` | `6` |
