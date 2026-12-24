@@ -575,7 +575,8 @@ class ApiTests(unittest.TestCase):
         group_vars = (output_root / "group_vars/ocp.yml").read_text()
         self.assertIn('"control-01": {}', inventory)
         self.assertIn('"node_status": "awaiting_ipa"', host_vars)
-        self.assertIn('"singleNic": "eno5"', host_vars)
+        # A placeholder has no discovered hardware, so no NIC name is assumed.
+        self.assertIn('"singleNic": ""', host_vars)
         self.assertIn('"singleVlanEnabled": true', host_vars)
         self.assertIn('"singleVlanId": "281"', host_vars)
         self.assertIn('"bondVlanEnabled": true', host_vars)
@@ -585,7 +586,7 @@ class ApiTests(unittest.TestCase):
         self.assertIn('"machineNetworkCidr": "192.0.2.0/24"', group_vars)
         self.assertIn('"genesisHostname": "edge"', group_vars)
         self.assertIn('"genesisIp": "192.0.2.35"', group_vars)
-        self.assertIn('"genesisNic": "eno5"', group_vars)
+        self.assertIn('"genesisNic": ""', group_vars)
         self.assertIn('"networkGateway": "192.0.2.1"', group_vars)
         self.assertIn('"mgmtNetworkCidr": "198.51.100.0/24"', group_vars)
         self.assertIn('"mgmtVlan": "280"', group_vars)

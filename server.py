@@ -399,8 +399,8 @@ DEFAULT_BLUEPRINT = {
     "ntpServers": [],
     "genesisHostname": "edge",
     "genesisIp": "192.0.2.35",
-    "genesisNic": "eno5",
-    "genesisNics": ["eno5"],
+    "genesisNic": "",
+    "genesisNics": [],
     "genesisDisks": [],
     "networkGateway": "192.0.2.1",
     "mgmtNetworkCidr": "198.51.100.0/24",
@@ -940,9 +940,44 @@ def config_preview(blueprint, inventory_groups, host_vars, pull_secret="", ssh_k
     return empty
 
 
+def discovered_nic_names(inventory_json):
+    """Interface names reported by a node's IPA or Redfish inventory."""
+    try:
+        inventory = json.loads(inventory_json) if inventory_json else {}
+    except (TypeError, ValueError):
+        return []
+    interfaces = inventory.get("interfaces") if isinstance(inventory, dict) else None
+    if not isinstance(interfaces, list):
+        return []
+    names = []
+    for interface in interfaces:
+        name = interface.get("name") if isinstance(interface, dict) else None
+        if isinstance(name, str) and name.strip() and name.strip() not in names:
+            names.append(name.strip())
+    return names
+
+
+def default_single_nic(inventory_json, genesis_nic):
+    """Hardware-agnostic machine-network NIC default.
+
+    Use the blueprint genesisNic only when this node reports that interface.
+    Otherwise use the node's only discovered NIC, or leave the choice empty so
+    the operator picks one. No NIC name is assumed.
+    """
+    names = discovered_nic_names(inventory_json)
+    preferred = genesis_nic.strip() if isinstance(genesis_nic, str) else ""
+    # A placeholder has no inventory yet, so an operator-set blueprint NIC is
+    # kept as its planned NIC. A discovered node only inherits it if it reports it.
+    if preferred and (not names or preferred in names):
+        return preferred
+    if len(names) == 1:
+        return names[0]
+    return ""
+
+
 DEFAULT_NODE_PREFERENCES = {
     "netType": "single",
-    "singleNic": "eno5",
+    "singleNic": "",
     "singleVlanEnabled": True,
     "singleVlanId": "281",
     "bondVlanEnabled": True,
@@ -2695,11 +2730,15 @@ class ApiHandler(BaseHTTPRequestHandler):
             apply_role_fields(preferences, node_uuid)
             merged_preferences[node_uuid] = preferences
             node_defaults = dict(DEFAULT_NODE_PREFERENCES)
-            genesis_nic = blueprint.get("genesisNic")
-            if isinstance(genesis_nic, str) and genesis_nic.strip():
-                node_defaults["singleNic"] = genesis_nic.strip()
+            node_defaults["singleNic"] = default_single_nic(
+                row["inventory_json"], blueprint.get("genesisNic")
+            )
             for key, value in node_defaults.items():
                 preferences.setdefault(key, value)
+            if not preferences.get("singleNic"):
+                # An empty choice (for example saved before discovery) still
+                # gets the discovered default instead of a guessed NIC name.
+                preferences["singleNic"] = node_defaults["singleNic"]
             if not is_placeholder and not serial_number:
                 source_name = "Redfish BMC" if row["source"] == "redfish" else "IPA report"
                 raise ValueError(

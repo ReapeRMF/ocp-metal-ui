@@ -79,6 +79,19 @@ function hostAddress(octet, machineNetworkCidr, currentIp) {
   return currentIp || 'From IPA';
 }
 
+// Pick the node's default machine-network NIC without assuming a NIC name.
+// A blueprint genesisNic is used only when this node actually reports it.
+// Otherwise a node with exactly one discovered NIC gets that NIC, and a node
+// with several NICs starts empty so the operator chooses ("-- Choose port --").
+function defaultSingleNic(node, blueprintNic) {
+  const names = (node?.inventory?.interfaces || []).map((nic) => nic?.name).filter(Boolean);
+  const preferred = typeof blueprintNic === 'string' ? blueprintNic.trim() : '';
+  // A placeholder has no inventory yet, so keep an operator-set blueprint NIC.
+  if (preferred && (names.length === 0 || names.includes(preferred))) return preferred;
+  if (names.length === 1) return names[0];
+  return '';
+}
+
 function findFastestDrive(disks) {
   if (!disks || disks.length === 0) return '';
   return disks.reduce((bestDisk, disk) => {
@@ -161,26 +174,122 @@ function CardTitle({ children, helpHeader, helpBody }) {
   );
 }
 
+// Copy with a temporary off-screen <textarea> and document.execCommand('copy').
+// Used when navigator.clipboard is missing (plain HTTP that is not localhost,
+// for example http://<host-ip>:3003) or when writeText rejects.
+function copyWithTextarea(text) {
+  if (typeof document === 'undefined' || typeof document.execCommand !== 'function') return false;
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.setAttribute('readonly', '');
+  area.setAttribute('aria-hidden', 'true');
+  area.tabIndex = -1;
+  area.style.position = 'fixed';
+  area.style.top = '0';
+  area.style.left = '-9999rem';
+  area.style.width = '0.0625rem';
+  area.style.height = '0.0625rem';
+  area.style.opacity = '0';
+  const previousFocus = document.activeElement;
+  document.body.appendChild(area);
+  let ok;
+  try {
+    area.focus({ preventScroll: true });
+    area.select();
+    area.setSelectionRange(0, area.value.length);
+    ok = document.execCommand('copy') === true;
+  } catch {
+    ok = false;
+  } finally {
+    document.body.removeChild(area);
+    if (previousFocus && typeof previousFocus.focus === 'function') {
+      previousFocus.focus({ preventScroll: true });
+    }
+  }
+  return ok;
+}
+
+async function copyTextToClipboard(text) {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to the textarea fallback.
+    }
+  }
+  return copyWithTextarea(text);
+}
+
+// sessionStorage helpers. Storage can throw in private or restricted contexts,
+// so every access is guarded and the caller falls back to in-memory state.
+function readSessionFlag(key) {
+  try {
+    const stored = window.sessionStorage.getItem(key);
+    if (stored === 'true') return true;
+    if (stored === 'false') return false;
+  } catch {
+    // Storage unavailable; use the default.
+  }
+  return null;
+}
+
+function writeSessionFlag(key, value) {
+  try {
+    window.sessionStorage.setItem(key, value ? 'true' : 'false');
+  } catch {
+    // Storage unavailable; the in-memory state still updates.
+  }
+}
+
+// Boolean state that survives re-mounts (tab switches) within the browser
+// session. The stored value wins over defaultValue once the operator toggles.
+function useSessionFlag(key, defaultValue) {
+  const [value, setValue] = useState(() => {
+    const stored = readSessionFlag(key);
+    return stored === null ? defaultValue : stored;
+  });
+  const setAndStore = useCallback((next) => {
+    setValue((prev) => {
+      const resolved = typeof next === 'function' ? next(prev) : next;
+      writeSessionFlag(key, resolved);
+      return resolved;
+    });
+  }, [key]);
+  return [value, setAndStore];
+}
+
 function CopyButton({ text, label = 'Copy' }) {
-  const [copied, setCopied] = useState(false);
+  const [status, setStatus] = useState('');
+  const timerRef = useRef(null);
+
+  useEffect(() => () => {
+    if (timerRef.current) window.clearTimeout(timerRef.current);
+  }, []);
 
   const copyText = async () => {
     if (!text) return;
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 2000);
-    } catch {
-      setCopied(false);
+    const ok = await copyTextToClipboard(text);
+    if (timerRef.current) window.clearTimeout(timerRef.current);
+    if (ok) {
+      setStatus('copied');
+      timerRef.current = window.setTimeout(() => setStatus(''), 2000);
+    } else {
+      setStatus('failed');
     }
   };
 
   return (
     <span className="copy-row">
       <Button variant="secondary" onClick={copyText} isDisabled={!text}>
-        {copied ? 'Copied' : label}
+        {status === 'copied' ? 'Copied' : label}
       </Button>
-      {copied ? <span className="copy-feedback" role="status">Copied</span> : null}
+      {status === 'copied' ? <span className="copy-feedback" role="status">Copied</span> : null}
+      {status === 'failed' ? (
+        <span className="copy-feedback copy-feedback-error" role="status">
+          Copy failed. Select the text and copy it manually.
+        </span>
+      ) : null}
     </span>
   );
 }
@@ -284,8 +393,9 @@ const DEFAULT_BLUEPRINT = {
   ntpServers: [],
   genesisHostname: 'edge',
   genesisIp: '192.0.2.35',
-  genesisNic: 'eno5',
-  genesisNics: ['eno5'],
+  // No hardware-specific NIC default: the operator picks from discovered NICs.
+  genesisNic: '',
+  genesisNics: [],
   genesisDisks: [],
   networkGateway: '192.0.2.1',
   mgmtNetworkCidr: '198.51.100.0/24',
@@ -423,7 +533,7 @@ export default function App() {
       return [node.uuid, {
         rootDisk: findFastestDrive(node.inventory.disks),
         netType: 'single',
-        singleNic: blueprintRef.current.genesisNic || 'eno5',
+        singleNic: defaultSingleNic(node, blueprintRef.current.genesisNic),
         singleVlanEnabled: true,
         singleVlanId: '281',
         bondNics: [],
@@ -1322,7 +1432,7 @@ function InstallSecrets({ outputDirectory, httpsEnabled }) {
 }
 
 function BlueprintStep({ blueprint, onChangeField, onChangeListField, onAddRegistry, onRegistryChange, onRemoveRegistry, outputDirectory, onOutputDirectoryChange, ansibleWorkingDir, httpsEnabled }) {
-  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useSessionFlag('bp-advanced-open', false);
 
   return (
     <PageSection variant="default" className="workflow-page">
@@ -1892,7 +2002,7 @@ function DiscoveredNodesPage({ nodes, assignments, onAssignmentChange, inventory
 
 function InventoryNodeCard({ node, cfg, onChangeField, onBondToggle }) {
   const [hardwareOpen, setHardwareOpen] = useState(false);
-  const [advancedOpen, setAdvancedOpen] = useState(cfg.netType === 'bond');
+  const [advancedOpen, setAdvancedOpen] = useSessionFlag(`inv-advanced-open-${node.uuid}`, cfg.netType === 'bond');
   const hasHardware = true;
   const selectedHardware = node;
 
